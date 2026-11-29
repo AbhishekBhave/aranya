@@ -325,11 +325,36 @@ export default function App() {
 
   const showDevanagari = profile?.showDevanagari ?? true;
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (forceConsent = false) => {
     setSigningIn(true);
     setAuthError(null);
     try {
-      await signInWithGoogleWorkspace();
+      const { accessToken } = await signInWithGoogleWorkspace({ forceConsent });
+
+      if (!accessToken) {
+        // The sign-in succeeded (Firebase Auth) but Google did not return an
+        // access token with the Workspace scopes. Retry once with forced consent
+        // to ensure the user re-grants Calendar, Tasks, Drive, and Gmail permissions.
+        if (!forceConsent) {
+          const retried = await signInWithGoogleWorkspace({ forceConsent: true });
+          if (!retried.accessToken) {
+            const msg =
+              'Google sign-in succeeded but Workspace permissions were not granted. ' +
+              'Please allow Calendar, Tasks, Drive, and Gmail access when prompted.';
+            setAuthError(msg);
+            showToast(msg, 'error');
+            return;
+          }
+        } else {
+          const msg =
+            'Google sign-in succeeded but Workspace permissions were not granted. ' +
+            'Please allow Calendar, Tasks, Drive, and Gmail access when prompted.';
+          setAuthError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+      }
+
       void queryClient.invalidateQueries({ queryKey: ['integrations-feed'] });
       showToast('Signed in & Google Suite connected.', 'success');
     } catch (err) {
@@ -779,7 +804,7 @@ export default function App() {
           {!googleToken && (
             <button
               type="button"
-              onClick={() => void handleGoogleSignIn()}
+              onClick={() => void handleGoogleSignIn(true)}
               className="w-full px-3 py-2 text-xs font-medium text-[#2D4A3E] bg-[#FFFDF9] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-lg transition-colors text-left"
             >
               Reconnect Google Suite
@@ -1164,7 +1189,7 @@ export default function App() {
               importedEvents={importedEvents}
               activeSchoolEmail={activeSchoolEmail}
               onRefreshFeed={() => void integrationsQuery.refetch()}
-              onReconnectGoogle={handleGoogleSignIn}
+              onReconnectGoogle={() => handleGoogleSignIn(true)}
               onSaveSchoolSyncEmail={(email) => updateSchoolSyncEmail(user.uid, email)}
               onRunEmailSyncNow={handleRunEmailSyncNow}
               onSendTestTodoEmail={handleSendTestTodoEmail}
