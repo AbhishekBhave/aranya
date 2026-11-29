@@ -45,7 +45,9 @@ export function getGoogleAccessToken(): string | null {
   return cachedGoogleAccessToken;
 }
 
-export async function signInWithGoogleWorkspace(): Promise<{
+export async function signInWithGoogleWorkspace(
+  options?: { forceConsent?: boolean }
+): Promise<{
   user: User;
   accessToken: string | null;
 }> {
@@ -53,11 +55,29 @@ export async function signInWithGoogleWorkspace(): Promise<{
   for (const scope of WORKSPACE_SCOPES) {
     provider.addScope(scope);
   }
-  provider.setCustomParameters({ prompt: 'select_account' });
+
+  // When reconnecting (forceConsent), use 'consent' to force Google to re-issue
+  // an access token with all Workspace scopes. Without this, Google may skip the
+  // consent screen for returning users and return a credential WITHOUT an access
+  // token, which silently breaks all Google API integrations.
+  // For initial sign-in, 'select_account' lets the user pick their account.
+  provider.setCustomParameters({
+    prompt: options?.forceConsent ? 'consent' : 'select_account',
+    access_type: 'online',
+    include_granted_scopes: 'true',
+  });
 
   const result = await signInWithPopup(auth, provider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const token = credential?.accessToken ?? null;
+
+  if (!token) {
+    console.warn(
+      'Google sign-in succeeded but no access token was returned. ' +
+      'The user may need to re-grant Workspace permissions.'
+    );
+  }
+
   setGoogleAccessToken(token);
   return { user: result.user, accessToken: token };
 }

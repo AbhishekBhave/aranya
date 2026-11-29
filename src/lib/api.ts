@@ -38,7 +38,10 @@ export async function fetchIntegrationsFeed(): Promise<IntegrationsFeedResponse>
 
 export function useIntegrationsFeed(enabled: boolean, googleTokenKey: string | null) {
   return useQuery({
-    queryKey: ['integrations-feed', Boolean(googleTokenKey)],
+    // Use the actual token value (not just Boolean) so the query refetches
+    // when the user reconnects and gets a fresh access token. This ensures
+    // switching from null→token or oldToken→newToken triggers a new fetch.
+    queryKey: ['integrations-feed', googleTokenKey ?? false],
     queryFn: fetchIntegrationsFeed,
     enabled,
     staleTime: 2 * 60 * 1000,
