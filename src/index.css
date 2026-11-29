@@ -1,0 +1,199 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-devanagari: "Noto Sans Devanagari", "Plus Jakarta Sans", sans-serif;
+
+  --color-parchment: #F7F4EC;
+  --color-paper: #FFFDF9;
+  --color-sandalwood: #EFEAE0;
+  --color-sandstone: #E2DBD0;
+  --color-ink: #1E221F;
+  --color-stone: #5E635C;
+  --color-tulsi: #2D4A3E;
+  --color-tulsi-deep: #223A30;
+  --color-eucalyptus: #E5EFE9;
+  --color-kumkum: #A84B2F;
+  --color-kumkum-soft: #F6E9E4;
+  --color-forest: #2E6F40;
+  --color-haldi: #C2851E;
+  --color-vermilion: #B03A3A;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-parchment);
+    color: var(--color-ink);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, .font-editorial {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.font-devanagari {
+  font-family: var(--font-devanagari);
+}
+
+/* Official Google Sign-In button styling matching workspace-integration guidelines */
+.gsi-material-button {
+  user-select: none;
+  appearance: none;
+  background-color: #FFFDF9;
+  border: 1px solid #D5CEC2;
+  border-radius: 8px;
+  color: #1E221F;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  height: 44px;
+  letter-spacing: 0.01em;
+  outline: none;
+  padding: 0 18px;
+  position: relative;
+  text-align: center;
+  transition: background-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 150ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.gsi-material-button:hover {
+  background-color: #F7F4EC;
+  border-color: #B9B0A0;
+}
+
+.gsi-material-button:active {
+  transform: scale(0.99);
+}
+
+.gsi-material-button:focus-visible {
+  outline: 2px solid #2D4A3E;
+  outline-offset: 2px;
+}
+
+.gsi-material-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.gsi-material-button-icon {
+  height: 18px;
+  width: 18px;
+  flex-shrink: 0;
+}
+
+/* Subtle Bindu breath exclusively for active Ekagrata deep-work focus mode */
+@keyframes bindu-breathe {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
+}
+
+.animate-bindu-breathe {
+  animation: bindu-breathe 6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-bindu-breathe {
+    animation: none;
+  }
+}
+
+/* Calm editorial markdown prose styling */
+.aranya-prose h1 {
+  font-family: var(--font-display);
+  font-size: 1.5rem;
+  font-weight: 500;
+  margin-top: 1.25rem;
+  margin-bottom: 0.5rem;
+  color: #1E221F;
+}
+
+.aranya-prose h2 {
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+  font-weight: 500;
+  margin-top: 1rem;
+  margin-bottom: 0.4rem;
+  color: #1E221F;
+}
+
+.aranya-prose h3 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin-top: 0.85rem;
+  margin-bottom: 0.35rem;
+  color: #1E221F;
+}
+
+.aranya-prose p {
+  margin-bottom: 0.75rem;
+  line-height: 1.65;
+}
+
+.aranya-prose ul {
+  list-style-type: disc;
+  padding-left: 1.35rem;
+  margin-bottom: 0.75rem;
+}
+
+.aranya-prose ol {
+  list-style-type: decimal;
+  padding-left: 1.35rem;
+  margin-bottom: 0.75rem;
+}
+
+.aranya-prose li {
+  margin-bottom: 0.3rem;
+  line-height: 1.6;
+}
+
+.aranya-prose blockquote {
+  padding-left: 1rem;
+  margin: 0.85rem 0;
+  color: #5E635C;
+  font-style: italic;
+  font-family: var(--font-display);
+}
+
+.aranya-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background-color: #EFEAE0;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+}
+
+.aranya-prose pre {
+  background-color: #EFEAE0;
+  border: 1px solid #E2DBD0;
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  margin: 0.85rem 0;
+}
+
+.aranya-prose pre code {
+  background-color: transparent;
+  padding: 0;
+}

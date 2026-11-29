@@ -1,0 +1,6 @@
+{
+  "name": "Aranya",
+  "description": "Personal operating system for multi-horizon planning, coursework, life reflections, personal notes, and Gemini research notebooks integrated with Google Suite, Microsoft 365, and Canvas LMS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

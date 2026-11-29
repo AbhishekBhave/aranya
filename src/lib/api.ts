@@ -1,0 +1,344 @@
+import { useQuery } from '@tanstack/react-query';
+import { auth, getGoogleAccessToken } from './firebase';
+import type {
+  EmailSyncRunResponse,
+  FlashcardItem,
+  IntegrationsFeedResponse,
+} from '../types/aranya';
+
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const user = auth.currentUser;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (user) {
+    const idToken = await user.getIdToken();
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+  const googleToken = getGoogleAccessToken();
+  if (googleToken) {
+    headers['X-Google-Access-Token'] = googleToken;
+  }
+  return headers;
+}
+
+export async function fetchIntegrationsFeed(): Promise<IntegrationsFeedResponse> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/feed', {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Failed to sync integrations' }));
+    throw new Error(err.error || 'Failed to sync integrations');
+  }
+  return res.json() as Promise<IntegrationsFeedResponse>;
+}
+
+export function useIntegrationsFeed(enabled: boolean, googleTokenKey: string | null) {
+  return useQuery({
+    queryKey: ['integrations-feed', Boolean(googleTokenKey)],
+    queryFn: fetchIntegrationsFeed,
+    enabled,
+    staleTime: 2 * 60 * 1000,
+    refetchOnWindowFocus: false,
+    retry: 1,
+  });
+}
+
+export async function getMicrosoftAuthUrl(): Promise<{ url: string; redirectUri: string }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/microsoft/auth-url', {
+    headers,
+    credentials: 'include',
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not initialize Microsoft 365 login');
+  return data;
+}
+
+export async function disconnectMicrosoft(): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/microsoft/disconnect', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+  });
+  if (!res.ok) throw new Error('Failed to disconnect Microsoft 365');
+}
+
+export async function createGoogleCalendarEvent(payload: {
+  title: string;
+  startIso: string;
+  endIso: string;
+  description?: string;
+}): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/google/calendar/events', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Calendar event creation failed' }));
+    throw new Error(err.error || 'Calendar event creation failed');
+  }
+}
+
+export async function updateGoogleTaskStatus(
+  listId: string,
+  taskId: string,
+  status: 'todo' | 'done'
+): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch(
+    `/api/integrations/google/tasks/${encodeURIComponent(listId)}/${encodeURIComponent(taskId)}`,
+    {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status }),
+      credentials: 'include',
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Google Task update failed' }));
+    throw new Error(err.error || 'Google Task update failed');
+  }
+}
+
+export async function updateMicrosoftTodoStatus(
+  listId: string,
+  taskId: string,
+  status: 'todo' | 'done'
+): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch(
+    `/api/integrations/microsoft/todo/${encodeURIComponent(listId)}/${encodeURIComponent(taskId)}`,
+    {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status }),
+      credentials: 'include',
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Microsoft To-Do update failed' }));
+    throw new Error(err.error || 'Microsoft To-Do update failed');
+  }
+}
+
+export async function pushTaskToMicrosoftTodoWebhook(payload: {
+  title: string;
+  dueDate?: string;
+  notes?: string;
+}): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/microsoft/webhook/todo', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Failed to push task to Microsoft To-Do' }));
+    throw new Error(err.error || 'Failed to push task to Microsoft To-Do');
+  }
+}
+
+export async function pushEventToOutlookCalendarWebhook(payload: {
+  subject: string;
+  start: string;
+  end: string;
+}): Promise<void> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/microsoft/webhook/calendar', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Failed to push event to Outlook Calendar' }));
+    throw new Error(err.error || 'Failed to push event to Outlook Calendar');
+  }
+}
+
+export async function runMicrosoftEmailSync(
+  options?: { forceRescan?: boolean }
+): Promise<EmailSyncRunResponse> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/microsoft/email-sync/run', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ forceRescan: Boolean(options?.forceRescan) }),
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({ error: 'Failed to run email sync worker' }));
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to run email sync worker');
+  }
+  return data as EmailSyncRunResponse;
+}
+
+export async function sendTodoEmailToSchool(payload: {
+  toEmail?: string;
+  title: string;
+  dueDate?: string;
+  notes?: string;
+}): Promise<{ ok: true; messageId: string; toEmail: string; subjectTag: string }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/microsoft/email-sync/send-todo', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({ error: 'Failed to send [CREATE-TODO] email' }));
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to send [CREATE-TODO] email');
+  }
+  return data;
+}
+
+export async function sendEventEmailToSchool(payload: {
+  toEmail?: string;
+  subject: string;
+  start: string;
+  end: string;
+}): Promise<{ ok: true; messageId: string; toEmail: string; subjectTag: string }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/microsoft/email-sync/send-event', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({ error: 'Failed to send [CREATE-EVENT] email' }));
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to send [CREATE-EVENT] email');
+  }
+  return data;
+}
+
+export async function parseIcsTextOnServer(icsText: string): Promise<{
+  events: {
+    title: string;
+    source: 'canvas-ics' | 'outlook-ics' | 'ics';
+    startIso: string;
+    endIso: string;
+    location?: string;
+    description?: string;
+  }[];
+}> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/integrations/ics/parse', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ icsText }),
+    credentials: 'include',
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not parse ICS calendar file');
+  return data;
+}
+
+// --- Server-Side Gemini Streaming SSE Helpers ---
+async function consumeSseStream(
+  url: string,
+  body: Record<string, unknown>,
+  onChunk: (text: string) => void
+): Promise<string> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    credentials: 'include',
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Gemini request failed' }));
+    throw new Error(err.error || 'Gemini request failed');
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('Streaming not supported in this browser');
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payloadStr = trimmed.slice(5).trim();
+      if (!payloadStr) continue;
+      const parsed = JSON.parse(payloadStr) as {
+        chunk?: string;
+        done?: boolean;
+        error?: string;
+      };
+      if (parsed.error) throw new Error(parsed.error);
+      if (parsed.chunk) {
+        fullText += parsed.chunk;
+        onChunk(fullText);
+      }
+    }
+  }
+
+  return fullText;
+}
+
+export function streamGeminiChat(
+  params: {
+    history: { role: 'user' | 'assistant'; content: string }[];
+    message: string;
+    workspaceContext?: string;
+  },
+  onChunk: (accumulatedText: string) => void
+): Promise<string> {
+  return consumeSseStream('/api/gemini/chat', params, onChunk);
+}
+
+export function streamNotebookQuery(
+  params: {
+    notebookTitle: string;
+    sources: { title: string; kind: string; content: string }[];
+    history: { role: 'user' | 'assistant'; content: string }[];
+    question: string;
+  },
+  onChunk: (accumulatedText: string) => void
+): Promise<string> {
+  return consumeSseStream('/api/gemini/notebook/query', params, onChunk);
+}
+
+export async function generateNotebookStudioArtifact(params: {
+  notebookTitle: string;
+  kind: 'study-guide' | 'briefing-outline' | 'flashcards';
+  sources: { title: string; kind: string; content: string }[];
+}): Promise<{
+  kind: 'study-guide' | 'briefing-outline' | 'flashcards';
+  title: string;
+  content?: string;
+  flashcards?: FlashcardItem[];
+}> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/gemini/notebook/studio', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+    credentials: 'include',
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not generate studio synthesis');
+  return data;
+}

@@ -1,0 +1,601 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User workspace preferences, Devanagari micro-label toggle, morning habit definitions, daily Sankalpa slots, and active life pillars.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "showDevanagari": {
+          "type": "boolean"
+        },
+        "morningBannerCollapsed": {
+          "type": "boolean"
+        },
+        "habits": {
+          "type": "array",
+          "description": "Up to 12 daily habit definitions"
+        },
+        "sankalpaIds": {
+          "type": "array",
+          "description": "Up to 3 pinned daily Sankalpa task IDs"
+        },
+        "releasedTriageIds": {
+          "type": "array",
+          "description": "Up to 100 Neti Neti released external item keys"
+        },
+        "schoolSyncEmail": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Optional school Outlook email address for Gmail-to-Power-Automate sync"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "showDevanagari", "habits", "sankalpaIds", "createdAt", "updatedAt"]
+    },
+    "TaskItem": {
+      "title": "TaskItem",
+      "description": "Personal task or promoted lightweight externalRef pointer from Google Tasks, Microsoft To-Do, Gmail, Outlook, or Canvas.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["todo", "done"]
+        },
+        "horizon": {
+          "type": "string",
+          "enum": ["today", "week", "backlog"]
+        },
+        "pillar": {
+          "type": "string",
+          "enum": ["Vidya", "Karma", "Sharira", "Sanga", "Atman"]
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "scheduledDay": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "goalId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "courseId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "focusMinutesLogged": {
+          "type": "number"
+        },
+        "externalRef": {
+          "type": "object",
+          "description": "Lightweight pointer to external task/email/assignment (source, externalId, url, courseLabel)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "status", "horizon", "pillar", "focusMinutesLogged", "createdAt", "updatedAt"]
+    },
+    "FocusBlock": {
+      "title": "FocusBlock",
+      "description": "Scheduled or completed Ekagrata deep-work session.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "dateKey": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "startTime": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "durationMins": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "active", "completed", "cancelled"]
+        },
+        "linkedTaskId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedGoalId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedCourseId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "resetBreakCompleted": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "dateKey", "startTime", "durationMins", "status", "resetBreakCompleted", "createdAt", "updatedAt"]
+    },
+    "GoalItem": {
+      "title": "GoalItem",
+      "description": "Quarterly or Yearly objective tracking both Outcome Milestones and Nishkama Karma Effort Rhythm.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "horizon": {
+          "type": "string",
+          "enum": ["quarterly", "yearly"]
+        },
+        "pillar": {
+          "type": "string",
+          "enum": ["Vidya", "Karma", "Sharira", "Sanga", "Atman"]
+        },
+        "targetDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "completed", "archived"]
+        },
+        "targetFocusBlocks": {
+          "type": "number"
+        },
+        "completedFocusBlocks": {
+          "type": "number"
+        },
+        "milestones": {
+          "type": "array",
+          "description": "Up to 25 outcome milestone objects"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "horizon", "pillar", "status", "targetFocusBlocks", "completedFocusBlocks", "milestones", "createdAt", "updatedAt"]
+    },
+    "CourseItem": {
+      "title": "CourseItem",
+      "description": "Formal Canvas course or self-directed Abhyasa skill track.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["course", "skill"]
+        },
+        "instructor": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "canvasCourseId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "pillar": {
+          "type": "string",
+          "enum": ["Vidya", "Karma", "Sharira", "Sanga", "Atman"]
+        },
+        "studyMinutesLogged": {
+          "type": "number"
+        },
+        "modules": {
+          "type": "array",
+          "description": "Up to 40 syllabus or skill milestone items"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "kind", "pillar", "studyMinutesLogged", "modules", "createdAt", "updatedAt"]
+    },
+    "LifeLesson": {
+      "title": "LifeLesson",
+      "description": "Viveka personal reflection, operating principle, or wisdom note with spaced resurfacing.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "insight": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 3000
+        },
+        "context": {
+          "type": "string",
+          "maxLength": 3000
+        },
+        "pillar": {
+          "type": "string",
+          "enum": ["Vidya", "Karma", "Sharira", "Sanga", "Atman"]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "revisitIntervalDays": {
+          "type": "number"
+        },
+        "nextRevisitAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastReviewedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "insight", "pillar", "pinned", "revisitIntervalDays", "nextRevisitAt", "createdAt", "updatedAt"]
+    },
+    "NoteItem": {
+      "title": "NoteItem",
+      "description": "Markdown personal note with collection, entity links, and lightweight Google Drive file pointers.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 50000
+        },
+        "collection": {
+          "type": "string",
+          "enum": ["Course Notes", "Ventures & Work", "Essays & Drafts", "Operating Principles", "Meetings"]
+        },
+        "linkedCourseId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedGoalId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedLessonId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveAttachments": {
+          "type": "array",
+          "description": "Up to 15 lightweight Google Drive document references"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "content", "collection", "driveAttachments", "createdAt", "updatedAt"]
+    },
+    "NotebookItem": {
+      "title": "NotebookItem",
+      "description": "Grounded Gemini research notebook with selected sources, Q&A exchanges, and generated study artifacts.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "pillar": {
+          "type": "string",
+          "enum": ["Vidya", "Karma", "Sharira", "Sanga", "Atman"]
+        },
+        "linkedCourseId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sources": {
+          "type": "array",
+          "description": "Up to 25 source entries (note/course/lesson pointers or pasted readings)"
+        },
+        "messages": {
+          "type": "array",
+          "description": "Up to 60 grounded Q&A messages"
+        },
+        "artifacts": {
+          "type": "array",
+          "description": "Up to 20 studio artifacts (Study Guide, Outline, Flashcards)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "pillar", "sources", "messages", "artifacts", "createdAt", "updatedAt"]
+    },
+    "AiChatThread": {
+      "title": "AiChatThread",
+      "description": "Persistent Aranya Gemini Chat conversation thread.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "includeWorkspaceContext": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "description": "Up to 80 chat messages"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "includeWorkspaceContext", "messages", "createdAt", "updatedAt"]
+    },
+    "DailyLog": {
+      "title": "DailyLog",
+      "description": "Per-day Sandhya record storing morning habit checkoffs and evening reflection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dateKey": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "completedHabitIds": {
+          "type": "array",
+          "description": "Up to 15 completed habit IDs"
+        },
+        "eveningReflection": {
+          "type": "string",
+          "maxLength": 3000
+        },
+        "gratitude": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "sandhyaCompleted": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "dateKey", "completedHabitIds", "eveningReflection", "sandhyaCompleted", "createdAt", "updatedAt"]
+    },
+    "ImportedEvent": {
+      "title": "ImportedEvent",
+      "description": "Persistent .ics calendar event imported from Canvas or Outlook.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "source": {
+          "type": "string",
+          "enum": ["canvas-ics", "outlook-ics", "ics"]
+        },
+        "startIso": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "endIso": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "source", "startIso", "endIso", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and workspace preferences."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskItem" },
+      "description": "User tasks and lightweight external task pointers."
+    },
+    "/users/{userId}/focusBlocks/{blockId}": {
+      "schema": { "$ref": "#/entities/FocusBlock" },
+      "description": "Ekagrata deep-work sessions."
+    },
+    "/users/{userId}/goals/{goalId}": {
+      "schema": { "$ref": "#/entities/GoalItem" },
+      "description": "Quarterly and yearly objectives with effort and milestone tracking."
+    },
+    "/users/{userId}/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/CourseItem" },
+      "description": "Courses and self-directed Abhyasa skill tracks."
+    },
+    "/users/{userId}/lifeLessons/{lessonId}": {
+      "schema": { "$ref": "#/entities/LifeLesson" },
+      "description": "Viveka life lessons and spaced reflections."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/NoteItem" },
+      "description": "Personal Markdown notes and Google Drive pointers."
+    },
+    "/users/{userId}/notebooks/{notebookId}": {
+      "schema": { "$ref": "#/entities/NotebookItem" },
+      "description": "Grounded Gemini research notebooks."
+    },
+    "/users/{userId}/aiChats/{chatId}": {
+      "schema": { "$ref": "#/entities/AiChatThread" },
+      "description": "Persistent Aranya Gemini chat threads."
+    },
+    "/users/{userId}/dailyLogs/{logId}": {
+      "schema": { "$ref": "#/entities/DailyLog" },
+      "description": "Per-day morning habits and evening Sandhya reflections."
+    },
+    "/users/{userId}/importedEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/ImportedEvent" },
+      "description": "Imported ICS calendar events from Canvas or Outlook."
+    }
+  }
+}
