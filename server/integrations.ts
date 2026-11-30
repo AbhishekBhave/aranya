@@ -194,12 +194,13 @@ async function readGoogleApiError(service: string, r: globalThis.Response): Prom
   return err;
 }
 
-async function fetchGoogleFeed(googleAccessToken: string): Promise<{
+export async function fetchGoogleFeed(googleAccessToken: string): Promise<{
   events: ExternalEvent[];
   tasks: ExternalTask[];
   triage: ExternalTriageItem[];
   driveFiles: DriveFileItem[];
   allFailed?: boolean;
+  expired?: boolean;
   error?: string;
 }> {
   const headers = { Authorization: `Bearer ${googleAccessToken}` };
@@ -382,7 +383,8 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
   }
 
   const allFailed = errors.length === 4;
-  const all401 = allFailed && errorDetails.every((d) => d.status === 401);
+  const any401 = errorDetails.some((d) => d.status === 401);
+  const expired = allFailed && any401;
 
   return {
     events,
@@ -390,8 +392,9 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
     triage,
     driveFiles,
     allFailed,
+    expired,
     error: allFailed
-      ? all401
+      ? expired
         ? 'Google session expired — reconnect Google Suite to refresh.'
         : `Google API access failed: ${errorDetails[0]?.message || 'Check API permissions and scopes.'}`
       : errors.length > 0
@@ -706,6 +709,7 @@ export function createIntegrationsRouter() {
             triage: ExternalTriageItem[];
             driveFiles: DriveFileItem[];
             allFailed?: boolean;
+            expired?: boolean;
             error?: string;
           }>({ events: [], tasks: [], triage: [], driveFiles: [] }),
         googleToken
@@ -752,7 +756,7 @@ export function createIntegrationsRouter() {
 
       const syncedAtIso = new Date().toISOString();
       const googleConnected = Boolean(
-        googleToken && !googleRes.allFailed && !googleRes.error?.includes('expired')
+        googleToken && !googleRes.allFailed && !googleRes.expired
       );
       const msConnected = Boolean(
         googleConnected ||

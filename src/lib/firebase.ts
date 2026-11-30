@@ -3,7 +3,6 @@ import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
-  reauthenticateWithPopup,
   signInWithPopup,
   signOut,
   type User,
@@ -24,26 +23,62 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
 // Strictly in-memory Google Workspace OAuth token (never written to localStorage/sessionStorage)
+const GOOGLE_TOKEN_TTL_MS = 55 * 60 * 1000;
 let cachedGoogleAccessToken: string | null = null;
+let cachedGoogleTokenExpiresAt: number | null = null;
 const tokenListeners = new Set<(token: string | null) => void>();
 
 function setGoogleAccessToken(token: string | null) {
   cachedGoogleAccessToken = token;
+  cachedGoogleTokenExpiresAt = token ? Date.now() + GOOGLE_TOKEN_TTL_MS : null;
   for (const listener of tokenListeners) {
     listener(token);
   }
 }
 
+export function clearGoogleAccessToken(): void {
+  if (cachedGoogleAccessToken !== null || cachedGoogleTokenExpiresAt !== null) {
+    setGoogleAccessToken(null);
+  }
+}
+
 export function subscribeGoogleToken(listener: (token: string | null) => void): () => void {
   tokenListeners.add(listener);
-  listener(cachedGoogleAccessToken);
+  listener(getGoogleAccessToken());
   return () => {
     tokenListeners.delete(listener);
   };
 }
 
 export function getGoogleAccessToken(): string | null {
+  if (
+    cachedGoogleAccessToken &&
+    cachedGoogleTokenExpiresAt !== null &&
+    Date.now() >= cachedGoogleTokenExpiresAt
+  ) {
+    setGoogleAccessToken(null);
+    return null;
+  }
   return cachedGoogleAccessToken;
+}
+
+function mapGoogleAuthError(err: unknown): Error {
+  const code = (err as { code?: string })?.code;
+  switch (code) {
+    case 'auth/popup-blocked':
+      return new Error(
+        'Sign-in popup was blocked by your browser. Allow popups for this site and try again.'
+      );
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return new Error('Google sign-in popup was closed before authorization completed.');
+    case 'auth/unauthorized-domain':
+      return new Error(
+        'This domain is not authorized in Firebase Authentication. Add it to Authorized Domains in Firebase Console.'
+      );
+    default:
+      return err instanceof Error ? err : new Error('Google sign-in failed.');
+  }
 }
 
 export async function signInWithGoogleWorkspace(
@@ -57,32 +92,23 @@ export async function signInWithGoogleWorkspace(
     provider.addScope(scope);
   }
 
-  // When reconnecting (forceConsent), use 'consent' to force Google to re-issue
-  // an access token with all Workspace scopes. Without this, Google may skip the
-  // consent screen for returning users and return a credential WITHOUT an access
-  // token, which silently breaks all Google API integrations.
-  // For initial sign-in, 'select_account' lets the user pick their account.
+  // Always include 'consent' in a single user-initiated popup so Google issues
+  // a fresh Workspace-scoped access token without needing a second async popup
+  // (which browsers block). On initial sign-in, 'select_account consent' also
+  // lets the user choose their Google account.
   provider.setCustomParameters({
-    prompt: options?.forceConsent ? 'consent' : 'select_account',
+    prompt: options?.forceConsent ? 'consent' : 'select_account consent',
     access_type: 'online',
     include_granted_scopes: 'true',
   });
 
   let result;
-  if (auth.currentUser && options?.forceConsent) {
-    try {
-      result = await reauthenticateWithPopup(auth.currentUser, provider);
-    } catch (err) {
-      const code = (err as { code?: string })?.code;
-      if (code === 'auth/user-mismatch') {
-        result = await signInWithPopup(auth, provider);
-      } else {
-        throw err;
-      }
-    }
-  } else {
+  try {
     result = await signInWithPopup(auth, provider);
+  } catch (err) {
+    throw mapGoogleAuthError(err);
   }
+
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const token = credential?.accessToken ?? null;
 

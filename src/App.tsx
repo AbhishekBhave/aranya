@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  clearGoogleAccessToken,
   observeAuth,
   signInWithGoogleWorkspace,
   signOutAranya,
@@ -250,6 +251,14 @@ export default function App() {
   const integrationsQuery = useIntegrationsFeed(Boolean(user && profileReady), googleToken);
   const feed = integrationsQuery.data;
 
+  // Clear stale in-memory Google token if the server reports it is expired
+  useEffect(() => {
+    const err = feed?.health.google.error?.toLowerCase();
+    if (googleToken && feed?.health.google.connected === false && err?.includes('expired')) {
+      clearGoogleAccessToken();
+    }
+  }, [googleToken, feed?.health.google.connected, feed?.health.google.error]);
+
   // Resolved school Outlook email (Firestore profile takes precedence, falls back to SCHOOL_SYNC_EMAIL secret)
   const activeSchoolEmail = (
     profile?.schoolSyncEmail ||
@@ -273,6 +282,10 @@ export default function App() {
       if (document.visibilityState !== 'visible') return;
       try {
         const res = await runMicrosoftEmailSync({ forceRescan: false });
+        if (res.error?.toLowerCase().includes('expired')) {
+          clearGoogleAccessToken();
+          return;
+        }
         if (res.upsertedCount > 0 || res.deletedCount > 0) {
           await queryClient.invalidateQueries({ queryKey: ['integrations-feed'] });
           const total = res.upsertedCount + res.deletedCount;
@@ -301,6 +314,9 @@ export default function App() {
       const res = await runMicrosoftEmailSync({ forceRescan });
       await queryClient.invalidateQueries({ queryKey: ['integrations-feed'] });
       if (res.error) {
+        if (res.error.toLowerCase().includes('expired')) {
+          clearGoogleAccessToken();
+        }
         showToast(res.error, 'error');
       } else if (res.upsertedCount > 0 || res.deletedCount > 0) {
         showToast(
@@ -332,27 +348,12 @@ export default function App() {
       const { accessToken } = await signInWithGoogleWorkspace({ forceConsent });
 
       if (!accessToken) {
-        // The sign-in succeeded (Firebase Auth) but Google did not return an
-        // access token with the Workspace scopes. Retry once with forced consent
-        // to ensure the user re-grants Calendar, Tasks, Drive, and Gmail permissions.
-        if (!forceConsent) {
-          const retried = await signInWithGoogleWorkspace({ forceConsent: true });
-          if (!retried.accessToken) {
-            const msg =
-              'Google sign-in succeeded but Workspace permissions were not granted. ' +
-              'Please allow Calendar, Tasks, Drive, and Gmail access when prompted.';
-            setAuthError(msg);
-            showToast(msg, 'error');
-            return;
-          }
-        } else {
-          const msg =
-            'Google sign-in succeeded but Workspace permissions were not granted. ' +
-            'Please allow Calendar, Tasks, Drive, and Gmail access when prompted.';
-          setAuthError(msg);
-          showToast(msg, 'error');
-          return;
-        }
+        const msg =
+          'Google sign-in succeeded but Workspace permissions were not granted. ' +
+          'Please click Connect Google Suite and allow Calendar, Tasks, Drive, and Gmail access when prompted.';
+        setAuthError(msg);
+        showToast(msg, 'error');
+        return;
       }
 
       void queryClient.invalidateQueries({ queryKey: ['integrations-feed'] });

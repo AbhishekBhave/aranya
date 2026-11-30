@@ -61,7 +61,11 @@ export async function requireFirebaseAuth(
     req.firebaseUid = decoded.uid;
     req.firebaseEmail = decoded.email;
     next();
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[Firebase Auth] verifyIdToken failed:',
+      err instanceof Error ? err.message : String(err)
+    );
     res.status(401).json({ error: 'Invalid or expired session token' });
   }
 }
