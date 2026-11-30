@@ -167,12 +167,39 @@ async function parseGoogleApiError(label: string, r: globalThis.Response): Promi
 }
 
 // --- Google Workspace Adapter ---
+async function readGoogleApiError(service: string, r: globalThis.Response): Promise<Error> {
+  let detail = '';
+  try {
+    const text = await r.text();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { error?: { message?: string } | string };
+        if (typeof parsed.error === 'string') {
+          detail = parsed.error;
+        } else if (parsed.error?.message) {
+          detail = parsed.error.message;
+        } else {
+          detail = text.slice(0, 200);
+        }
+      } catch {
+        detail = text.slice(0, 200);
+      }
+    }
+  } catch {
+    // ignore body read error
+  }
+  const err = new Error(`${service} (${r.status})${detail ? `: ${detail}` : ''}`);
+  (err as Error & { status?: number; detail?: string }).status = r.status;
+  (err as Error & { status?: number; detail?: string }).detail = detail;
+  return err;
+}
+
 async function fetchGoogleFeed(googleAccessToken: string): Promise<{
   events: ExternalEvent[];
   tasks: ExternalTask[];
   triage: ExternalTriageItem[];
   driveFiles: DriveFileItem[];
-  connected: boolean;
+  allFailed?: boolean;
   error?: string;
 }> {
   const headers = { Authorization: `Bearer ${googleAccessToken}` };
@@ -190,13 +217,13 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       )}&singleEvents=true&orderBy=startTime&maxResults=35`,
       { headers }
     ).then(async (r) => {
-      if (!r.ok) await parseGoogleApiError('Calendar', r);
+      if (!r.ok) throw await readGoogleApiError('Calendar', r);
       return r.json();
     }),
     fetch('https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=6', {
       headers,
     }).then(async (r) => {
-      if (!r.ok) await parseGoogleApiError('Tasks', r);
+      if (!r.ok) throw await readGoogleApiError('Tasks', r);
       const listsData = (await r.json()) as {
         items?: { id: string; title: string }[];
       };
@@ -243,7 +270,7 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       )}&maxResults=6`,
       { headers }
     ).then(async (r) => {
-      if (!r.ok) await parseGoogleApiError('Gmail', r);
+      if (!r.ok) throw await readGoogleApiError('Gmail', r);
       const list = (await r.json()) as { messages?: { id: string }[] };
       const msgs = list.messages || [];
       const details = await Promise.allSettled(
@@ -292,21 +319,22 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       )}&fields=files(id,name,mimeType,webViewLink,modifiedTime)`,
       { headers }
     ).then(async (r) => {
-      if (!r.ok) await parseGoogleApiError('Drive', r);
+      if (!r.ok) throw await readGoogleApiError('Drive', r);
       const d = (await r.json()) as { files?: DriveFileItem[] };
       return (d.files || []).filter((f) => Boolean(f.id && f.name && f.webViewLink));
     }),
   ]);
 
   const errors: string[] = [];
-  const errorDetails: string[] = [];
-  let authExpiredCount = 0;
-
-  const recordErr = (name: string, reason: unknown) => {
-    errors.push(name);
-    const errObj = reason as (Error & { status?: number }) | undefined;
-    if (errObj?.status === 401) authExpiredCount++;
-    if (errObj?.message) errorDetails.push(errObj.message);
+  const errorDetails: { service: string; status?: number; message: string }[] = [];
+  const recordFailure = (service: string, reason: unknown) => {
+    errors.push(service);
+    const err = reason as { status?: number; message?: string } | undefined;
+    errorDetails.push({
+      service,
+      status: err?.status,
+      message: err?.message || service,
+    });
   };
 
   const events: ExternalEvent[] = [];
@@ -337,35 +365,38 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       });
     }
   } else {
-    recordErr('Calendar', calResult.reason);
+    recordFailure('Calendar', calResult.reason);
   }
 
   const tasks = tasksResult.status === 'fulfilled' ? tasksResult.value : [];
-  if (tasksResult.status === 'rejected') recordErr('Tasks', tasksResult.reason);
+  if (tasksResult.status === 'rejected') recordFailure('Tasks', tasksResult.reason);
 
   const triage = gmailResult.status === 'fulfilled' ? gmailResult.value : [];
-  if (gmailResult.status === 'rejected') recordErr('Gmail', gmailResult.reason);
+  if (gmailResult.status === 'rejected') recordFailure('Gmail', gmailResult.reason);
 
   const driveFiles = driveResult.status === 'fulfilled' ? driveResult.value : [];
-  if (driveResult.status === 'rejected') recordErr('Drive', driveResult.reason);
+  if (driveResult.status === 'rejected') recordFailure('Drive', driveResult.reason);
+
+  if (errorDetails.length > 0) {
+    console.error('[Google Feed Sync Error]', errorDetails.map((d) => d.message).join(' | '));
+  }
 
   const allFailed = errors.length === 4;
-  const connected = !allFailed;
-  const errorSummary = allFailed
-    ? authExpiredCount > 0
-      ? 'Google access token expired — click Reconnect Google Suite to refresh.'
-      : errorDetails[0] || 'Google Workspace APIs rejected the access token — reconnect to re-authorize.'
-    : errors.length > 0
-      ? `Partial Google sync (${errorDetails[0] || `${errors.join(', ')} unavailable`})`
-      : undefined;
+  const all401 = allFailed && errorDetails.every((d) => d.status === 401);
 
   return {
     events,
     tasks,
     triage,
     driveFiles,
-    connected,
-    error: errorSummary,
+    allFailed,
+    error: allFailed
+      ? all401
+        ? 'Google session expired — reconnect Google Suite to refresh.'
+        : `Google API access failed: ${errorDetails[0]?.message || 'Check API permissions and scopes.'}`
+      : errors.length > 0
+        ? `Partial Google sync (${errorDetails.map((d) => d.message).join('; ')})`
+        : undefined,
   };
 }
 
@@ -670,33 +701,33 @@ export function createIntegrationsRouter() {
         googleToken
           ? fetchGoogleFeed(googleToken)
           : Promise.resolve<{
-              events: ExternalEvent[];
-              tasks: ExternalTask[];
-              triage: ExternalTriageItem[];
-              driveFiles: DriveFileItem[];
-              connected: boolean;
-              error?: string;
-            }>({ events: [], tasks: [], triage: [], driveFiles: [], connected: false }),
+            events: ExternalEvent[];
+            tasks: ExternalTask[];
+            triage: ExternalTriageItem[];
+            driveFiles: DriveFileItem[];
+            allFailed?: boolean;
+            error?: string;
+          }>({ events: [], tasks: [], triage: [], driveFiles: [], connected: false }),
         googleToken
           ? syncOutlookEmailsFromGmail(googleToken, { minIntervalMs: 12_000 })
           : Promise.resolve(null),
         msSession
           ? fetchMicrosoftFeed(msSession.accessToken)
           : Promise.resolve<{
-              events: ExternalEvent[];
-              tasks: ExternalTask[];
-              triage: ExternalTriageItem[];
-              error?: string;
-            }>({ events: [], tasks: [], triage: [] }),
+            events: ExternalEvent[];
+            tasks: ExternalTask[];
+            triage: ExternalTriageItem[];
+            error?: string;
+          }>({ events: [], tasks: [], triage: [] }),
         canvasCfg.configured && canvasCfg.baseUrl
           ? fetchCanvasFeed(canvasCfg.baseUrl, canvasCfg.token)
           : Promise.resolve<{
-              courses: CanvasCourseSummary[];
-              events: ExternalEvent[];
-              tasks: ExternalTask[];
-              triage: ExternalTriageItem[];
-              error?: string;
-            }>({ courses: [], events: [], tasks: [], triage: [] }),
+            courses: CanvasCourseSummary[];
+            events: ExternalEvent[];
+            tasks: ExternalTask[];
+            triage: ExternalTriageItem[];
+            error?: string;
+          }>({ courses: [], events: [], tasks: [], triage: [] }),
       ]);
 
       // Read Microsoft store AFTER Gmail [OUTLOOK-SYNC] worker completes so newly ingested items appear immediately
@@ -720,13 +751,15 @@ export function createIntegrationsRouter() {
       const msTriage = Array.from(mergedMsTriageMap.values());
 
       const syncedAtIso = new Date().toISOString();
-      const googleConnected = Boolean(googleToken && googleRes.connected);
+      const googleConnected = Boolean(
+        googleToken && !googleRes.allFailed && !googleRes.error?.includes('expired')
+      );
       const msConnected = Boolean(
         googleConnected ||
-          (msSession && !msRes.error) ||
-          msWebhookCfg.secretConfigured ||
-          msWebhookFeed.events.length > 0 ||
-          msWebhookFeed.tasks.length > 0
+        (msSession && !msRes.error) ||
+        msWebhookCfg.secretConfigured ||
+        msWebhookFeed.events.length > 0 ||
+        msWebhookFeed.tasks.length > 0
       );
 
       const payload: IntegrationsFeedResponse = {
