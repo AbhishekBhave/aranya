@@ -707,7 +707,7 @@ export function createIntegrationsRouter() {
             driveFiles: DriveFileItem[];
             allFailed?: boolean;
             error?: string;
-          }>({ events: [], tasks: [], triage: [], driveFiles: [], connected: false }),
+          }>({ events: [], tasks: [], triage: [], driveFiles: [] }),
         googleToken
           ? syncOutlookEmailsFromGmail(googleToken, { minIntervalMs: 12_000 })
           : Promise.resolve(null),

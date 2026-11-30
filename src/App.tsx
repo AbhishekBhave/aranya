@@ -1184,6 +1184,14 @@ export default function App() {
               user={user}
               profile={profile}
               feed={feed}
+              feedError={
+                integrationsQuery.error instanceof Error
+                  ? integrationsQuery.error.message
+                  : undefined
+              }
+              authError={authError}
+              signingIn={signingIn}
+              hasGoogleToken={Boolean(googleToken)}
               isFetching={integrationsQuery.isFetching}
               emailSyncRunning={emailSyncRunning}
               importedEvents={importedEvents}

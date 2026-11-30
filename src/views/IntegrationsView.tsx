@@ -24,6 +24,8 @@ interface IntegrationsViewProps {
   profile: UserProfile | null;
   feed?: IntegrationsFeedResponse;
   feedError?: string;
+  authError?: string | null;
+  signingIn?: boolean;
   hasGoogleToken: boolean;
   isFetching: boolean;
   emailSyncRunning: boolean;
@@ -83,6 +85,8 @@ export function IntegrationsView({
   profile,
   feed,
   feedError,
+  authError,
+  signingIn,
   hasGoogleToken,
   isFetching,
   emailSyncRunning,
@@ -242,9 +246,9 @@ export function IntegrationsView({
             For security, your Google Workspace access token stays strictly in browser memory (never saved to browser storage or database), so a quick one-click reconnect is needed after a full page reload.
           </p>
 
-          {(feed?.health.google.error || feedError) && (
+          {(feed?.health.google.error || feedError || authError) && (
             <p className="text-xs text-[#B03A3A] bg-[#F6E9E4]/65 border border-[#E2DBD0] rounded-lg px-3 py-2">
-              {feed?.health.google.error || feedError}
+              {feed?.health.google.error || feedError || authError}
             </p>
           )}
 
@@ -257,10 +261,15 @@ export function IntegrationsView({
             </span>
             <button
               type="button"
+              disabled={signingIn}
               onClick={() => void onReconnectGoogle()}
-              className="px-3.5 py-1.5 text-xs font-medium text-[#1E221F] bg-[#EFEAE0] hover:bg-[#E2DBD0] rounded-lg transition-colors whitespace-nowrap"
+              className="px-3.5 py-1.5 text-xs font-medium text-[#1E221F] bg-[#EFEAE0] hover:bg-[#E2DBD0] rounded-lg transition-colors whitespace-nowrap disabled:opacity-60"
             >
-              {googleConnected ? 'Refresh Google Token' : 'Connect Google Suite'}
+              {signingIn
+                ? 'Connecting...'
+                : googleConnected
+                  ? 'Refresh Google Token'
+                  : 'Connect Google Suite'}
             </button>
           </div>
         </section>

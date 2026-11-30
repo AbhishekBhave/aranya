@@ -3,6 +3,7 @@ import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   signInWithPopup,
   signOut,
   type User,
@@ -67,7 +68,21 @@ export async function signInWithGoogleWorkspace(
     include_granted_scopes: 'true',
   });
 
-  const result = await signInWithPopup(auth, provider);
+  let result;
+  if (auth.currentUser && options?.forceConsent) {
+    try {
+      result = await reauthenticateWithPopup(auth.currentUser, provider);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/user-mismatch') {
+        result = await signInWithPopup(auth, provider);
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    result = await signInWithPopup(auth, provider);
+  }
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const token = credential?.accessToken ?? null;
 
