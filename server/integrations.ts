@@ -149,12 +149,30 @@ async function getValidMicrosoftToken(
   }
 }
 
+async function parseGoogleApiError(label: string, r: globalThis.Response): Promise<never> {
+  let detail = '';
+  try {
+    const body = (await r.json()) as { error?: { message?: string } };
+    if (body?.error?.message) {
+      detail = body.error.message;
+    }
+  } catch {
+    // Ignore non-JSON error body
+  }
+  const err = new Error(
+    `${label} (${r.status})${detail ? `: ${detail.slice(0, 140)}` : ''}`
+  ) as Error & { status?: number };
+  err.status = r.status;
+  throw err;
+}
+
 // --- Google Workspace Adapter ---
 async function fetchGoogleFeed(googleAccessToken: string): Promise<{
   events: ExternalEvent[];
   tasks: ExternalTask[];
   triage: ExternalTriageItem[];
   driveFiles: DriveFileItem[];
+  connected: boolean;
   error?: string;
 }> {
   const headers = { Authorization: `Bearer ${googleAccessToken}` };
@@ -172,13 +190,13 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       )}&singleEvents=true&orderBy=startTime&maxResults=35`,
       { headers }
     ).then(async (r) => {
-      if (!r.ok) throw new Error(`Calendar ${r.status}`);
+      if (!r.ok) await parseGoogleApiError('Calendar', r);
       return r.json();
     }),
     fetch('https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=6', {
       headers,
     }).then(async (r) => {
-      if (!r.ok) throw new Error(`Tasks ${r.status}`);
+      if (!r.ok) await parseGoogleApiError('Tasks', r);
       const listsData = (await r.json()) as {
         items?: { id: string; title: string }[];
       };
@@ -225,7 +243,7 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       )}&maxResults=6`,
       { headers }
     ).then(async (r) => {
-      if (!r.ok) throw new Error(`Gmail ${r.status}`);
+      if (!r.ok) await parseGoogleApiError('Gmail', r);
       const list = (await r.json()) as { messages?: { id: string }[] };
       const msgs = list.messages || [];
       const details = await Promise.allSettled(
@@ -274,13 +292,23 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       )}&fields=files(id,name,mimeType,webViewLink,modifiedTime)`,
       { headers }
     ).then(async (r) => {
-      if (!r.ok) throw new Error(`Drive ${r.status}`);
+      if (!r.ok) await parseGoogleApiError('Drive', r);
       const d = (await r.json()) as { files?: DriveFileItem[] };
       return (d.files || []).filter((f) => Boolean(f.id && f.name && f.webViewLink));
     }),
   ]);
 
   const errors: string[] = [];
+  const errorDetails: string[] = [];
+  let authExpiredCount = 0;
+
+  const recordErr = (name: string, reason: unknown) => {
+    errors.push(name);
+    const errObj = reason as (Error & { status?: number }) | undefined;
+    if (errObj?.status === 401) authExpiredCount++;
+    if (errObj?.message) errorDetails.push(errObj.message);
+  };
+
   const events: ExternalEvent[] = [];
   if (calResult.status === 'fulfilled') {
     const items = (calResult.value as {
@@ -309,29 +337,35 @@ async function fetchGoogleFeed(googleAccessToken: string): Promise<{
       });
     }
   } else {
-    errors.push('Calendar');
+    recordErr('Calendar', calResult.reason);
   }
 
   const tasks = tasksResult.status === 'fulfilled' ? tasksResult.value : [];
-  if (tasksResult.status === 'rejected') errors.push('Tasks');
+  if (tasksResult.status === 'rejected') recordErr('Tasks', tasksResult.reason);
 
   const triage = gmailResult.status === 'fulfilled' ? gmailResult.value : [];
-  if (gmailResult.status === 'rejected') errors.push('Gmail');
+  if (gmailResult.status === 'rejected') recordErr('Gmail', gmailResult.reason);
 
   const driveFiles = driveResult.status === 'fulfilled' ? driveResult.value : [];
-  if (driveResult.status === 'rejected') errors.push('Drive');
+  if (driveResult.status === 'rejected') recordErr('Drive', driveResult.reason);
+
+  const allFailed = errors.length === 4;
+  const connected = !allFailed;
+  const errorSummary = allFailed
+    ? authExpiredCount > 0
+      ? 'Google access token expired — click Reconnect Google Suite to refresh.'
+      : errorDetails[0] || 'Google Workspace APIs rejected the access token — reconnect to re-authorize.'
+    : errors.length > 0
+      ? `Partial Google sync (${errorDetails[0] || `${errors.join(', ')} unavailable`})`
+      : undefined;
 
   return {
     events,
     tasks,
     triage,
     driveFiles,
-    error:
-      errors.length === 4
-        ? 'Google session expired — reconnect Google Suite to refresh.'
-        : errors.length > 0
-          ? `Partial Google sync (${errors.join(', ')} unavailable)`
-          : undefined,
+    connected,
+    error: errorSummary,
   };
 }
 
@@ -640,8 +674,9 @@ export function createIntegrationsRouter() {
               tasks: ExternalTask[];
               triage: ExternalTriageItem[];
               driveFiles: DriveFileItem[];
+              connected: boolean;
               error?: string;
-            }>({ events: [], tasks: [], triage: [], driveFiles: [] }),
+            }>({ events: [], tasks: [], triage: [], driveFiles: [], connected: false }),
         googleToken
           ? syncOutlookEmailsFromGmail(googleToken, { minIntervalMs: 12_000 })
           : Promise.resolve(null),
@@ -685,7 +720,7 @@ export function createIntegrationsRouter() {
       const msTriage = Array.from(mergedMsTriageMap.values());
 
       const syncedAtIso = new Date().toISOString();
-      const googleConnected = Boolean(googleToken && !googleRes.error?.includes('expired'));
+      const googleConnected = Boolean(googleToken && googleRes.connected);
       const msConnected = Boolean(
         googleConnected ||
           (msSession && !msRes.error) ||

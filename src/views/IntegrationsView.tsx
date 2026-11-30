@@ -23,6 +23,8 @@ interface IntegrationsViewProps {
   user: User;
   profile: UserProfile | null;
   feed?: IntegrationsFeedResponse;
+  feedError?: string;
+  hasGoogleToken: boolean;
   isFetching: boolean;
   emailSyncRunning: boolean;
   importedEvents: ImportedEvent[];
@@ -80,6 +82,8 @@ export function IntegrationsView({
   user,
   profile,
   feed,
+  feedError,
+  hasGoogleToken,
   isFetching,
   emailSyncRunning,
   importedEvents,
@@ -211,12 +215,20 @@ export function IntegrationsView({
             </div>
             <span
               className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                googleConnected ? 'text-[#2E6F40]' : 'text-[#C2851E]'
+                googleConnected
+                  ? 'text-[#2E6F40]'
+                  : hasGoogleToken && isFetching
+                    ? 'text-[#2D4A3E]'
+                    : 'text-[#C2851E]'
               }`}
             >
               {googleConnected ? (
                 <>
                   <CheckCircle2 className="w-4 h-4" /> Connected
+                </>
+              ) : hasGoogleToken && isFetching ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin" /> Verifying...
                 </>
               ) : (
                 <>
@@ -227,24 +239,28 @@ export function IntegrationsView({
           </div>
 
           <p className="text-sm text-[#5E635C] leading-relaxed">
-            Your Google Workspace access token is held strictly in browser memory for privacy. It also powers the DLP-safe Gmail email sync bridge for Outlook Calendar & Microsoft To-Do. Click{' '}
-            <strong className="font-medium text-[#1E221F]">Refresh Google Token</strong> once after enabling Gmail sending.
+            For security, your Google Workspace access token stays strictly in browser memory (never saved to browser storage or database), so a quick one-click reconnect is needed after a full page reload.
           </p>
 
-          {feed?.health.google.error && (
-            <p className="text-xs text-[#B03A3A]">{feed.health.google.error}</p>
+          {(feed?.health.google.error || feedError) && (
+            <p className="text-xs text-[#B03A3A] bg-[#F6E9E4]/65 border border-[#E2DBD0] rounded-lg px-3 py-2">
+              {feed?.health.google.error || feedError}
+            </p>
           )}
 
           <div className="flex items-center justify-between pt-3 border-t border-[#EFEAE0]">
             <span className="text-xs text-[#5E635C] tabular-nums-mono">
-              {formatSyncTime(feed?.health.google.lastSyncedIso, 'Not synced yet')}
+              {formatSyncTime(
+                feed?.health.google.lastSyncedIso,
+                hasGoogleToken ? 'Token active · syncing...' : 'Not connected in this tab'
+              )}
             </span>
             <button
               type="button"
               onClick={() => void onReconnectGoogle()}
               className="px-3.5 py-1.5 text-xs font-medium text-[#1E221F] bg-[#EFEAE0] hover:bg-[#E2DBD0] rounded-lg transition-colors whitespace-nowrap"
             >
-              {googleConnected ? 'Refresh Google Token' : 'Reconnect Google Suite'}
+              {googleConnected ? 'Refresh Google Token' : 'Connect Google Suite'}
             </button>
           </div>
         </section>
