@@ -17,7 +17,7 @@ async function buildAuthHeaders(): Promise<Record<string, string>> {
   }
   const googleToken = getGoogleAccessToken();
   if (googleToken) {
-    headers['X-Google-Access-Token'] = googleToken;
+    headers['X-Aranya-Google-Token'] = googleToken;
   }
   return headers;
 }

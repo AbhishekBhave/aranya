@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { afterEach, describe, it } from 'node:test';
 import express from 'express';
-import { createIntegrationsRouter, fetchGoogleFeed } from './integrations.ts';
+import { createIntegrationsRouter, extractGoogleAccessToken, fetchGoogleFeed } from './integrations.ts';
 
 const originalFetch = globalThis.fetch;
 
@@ -189,5 +189,30 @@ describe('integrations router auth guards', () => {
       const body = (await res.json()) as { error?: string };
       assert.equal(body.error, 'Invalid or expired session token');
     });
+  });
+});
+
+describe('extractGoogleAccessToken', () => {
+  it('reads X-Aranya-Google-Token when X-Google-Access-Token is stripped', () => {
+    const req = {
+      headers: { 'x-aranya-google-token': '  ya29.valid-aranya-token  ' },
+    } as unknown as Parameters<typeof extractGoogleAccessToken>[0];
+    assert.equal(extractGoogleAccessToken(req), 'ya29.valid-aranya-token');
+  });
+
+  it('falls back to X-Google-Access-Token if X-Aranya-Google-Token is absent', () => {
+    const req = {
+      headers: { 'x-google-access-token': 'ya29.legacy-token' },
+    } as unknown as Parameters<typeof extractGoogleAccessToken>[0];
+    assert.equal(extractGoogleAccessToken(req), 'ya29.legacy-token');
+  });
+
+  it('returns null when neither header is present or token is too short', () => {
+    const emptyReq = { headers: {} } as unknown as Parameters<typeof extractGoogleAccessToken>[0];
+    const shortReq = {
+      headers: { 'x-aranya-google-token': 'short' },
+    } as unknown as Parameters<typeof extractGoogleAccessToken>[0];
+    assert.equal(extractGoogleAccessToken(emptyReq), null);
+    assert.equal(extractGoogleAccessToken(shortReq), null);
   });
 });

@@ -37,6 +37,20 @@ import type {
 const MS_COOKIE_NAME = 'aranya_ms_session';
 const MS_STATE_COOKIE = 'aranya_ms_state';
 
+/**
+ * Extracts the Google Workspace OAuth access token from the request.
+ * Uses X-Aranya-Google-Token because Google Cloud's frontend proxy (GFE)
+ * strips X-Google-* headers from external requests in deployed environments.
+ * Falls back to X-Google-Access-Token for local/legacy callers.
+ */
+export function extractGoogleAccessToken(req: Request): string | null {
+  const raw =
+    req.headers['x-aranya-google-token'] ?? req.headers['x-google-access-token'];
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 10 ? trimmed : null;
+}
+
 interface MicrosoftSessionToken {
   accessToken: string;
   refreshToken?: string;
@@ -687,11 +701,7 @@ export function createIntegrationsRouter() {
     '/api/integrations/feed',
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
-      const googleTokenHeader = req.headers['x-google-access-token'];
-      const googleToken =
-        typeof googleTokenHeader === 'string' && googleTokenHeader.trim().length > 10
-          ? googleTokenHeader.trim()
-          : null;
+      const googleToken = extractGoogleAccessToken(req);
 
       const msCfg = getMicrosoftConfig();
       const msWebhookCfg = getMicrosoftWebhookConfig();
@@ -1006,14 +1016,14 @@ export function createIntegrationsRouter() {
     '/api/integrations/microsoft/email-sync/run',
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
-      const googleToken = req.headers['x-google-access-token'];
-      if (typeof googleToken !== 'string' || !googleToken.trim()) {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
         res.status(401).json({ error: 'Reconnect Google Suite to run the Gmail email sync worker.' });
         return;
       }
 
       const { forceRescan } = (req.body || {}) as { forceRescan?: boolean };
-      const result = await syncOutlookEmailsFromGmail(googleToken.trim(), {
+      const result = await syncOutlookEmailsFromGmail(googleToken, {
         forceRescan: Boolean(forceRescan),
       });
       const feedSnapshot = getMicrosoftWebhookFeed();
@@ -1032,8 +1042,8 @@ export function createIntegrationsRouter() {
     '/api/integrations/microsoft/email-sync/send-todo',
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
-      const googleToken = req.headers['x-google-access-token'];
-      if (typeof googleToken !== 'string' || !googleToken.trim()) {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
         res.status(401).json({ error: 'Reconnect Google Suite to send [CREATE-TODO] sync emails.' });
         return;
       }
@@ -1099,8 +1109,8 @@ export function createIntegrationsRouter() {
     '/api/integrations/microsoft/email-sync/send-event',
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
-      const googleToken = req.headers['x-google-access-token'];
-      if (typeof googleToken !== 'string' || !googleToken.trim()) {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
         res.status(401).json({ error: 'Reconnect Google Suite to send [CREATE-EVENT] sync emails.' });
         return;
       }
@@ -1156,8 +1166,8 @@ export function createIntegrationsRouter() {
     '/api/integrations/google/calendar/events',
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
-      const googleToken = req.headers['x-google-access-token'];
-      if (typeof googleToken !== 'string' || !googleToken.trim()) {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
         res.status(401).json({ error: 'Reconnect Google Suite to create calendar events.' });
         return;
       }
@@ -1208,8 +1218,8 @@ export function createIntegrationsRouter() {
     '/api/integrations/google/tasks/:listId/:taskId',
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
-      const googleToken = req.headers['x-google-access-token'];
-      if (typeof googleToken !== 'string' || !googleToken.trim()) {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
         res.status(401).json({ error: 'Reconnect Google Suite to update Google Tasks.' });
         return;
       }
