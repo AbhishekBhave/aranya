@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Play, Plus, Trash2 } from 'lucide-react';
+import { Check, GripVertical, Play, Plus, Trash2 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   LIFE_PILLARS,
+  type CourseItem,
   type ExternalEvent,
   type FocusBlock,
   type GoalItem,
@@ -10,15 +12,35 @@ import {
   type TaskItem,
 } from '../types/aranya';
 import { addDaysDateKey, getTodayKey, makeSafeId } from '../lib/firestore';
+import { TaskEditModal } from '../components/TaskEditModal';
 
 interface PlanningViewProps {
   showDevanagari: boolean;
   tasks: TaskItem[];
   focusBlocks: FocusBlock[];
   goals: GoalItem[];
+  courses: CourseItem[];
   externalEvents: ExternalEvent[];
   onToggleTask: (task: TaskItem) => Promise<void>;
   onScheduleTaskDay: (taskId: string, dayKey: string) => Promise<void>;
+  onUpdateTask: (
+    taskId: string,
+    patch: Partial<
+      Pick<
+        TaskItem,
+        | 'title'
+        | 'notes'
+        | 'status'
+        | 'horizon'
+        | 'pillar'
+        | 'dueDate'
+        | 'scheduledDay'
+        | 'goalId'
+        | 'courseId'
+      >
+    >
+  ) => Promise<void>;
+  onDeleteTask: (taskId: string) => Promise<void>;
   onCreateGoal: (input: {
     title: string;
     description?: string;
@@ -44,9 +66,12 @@ export function PlanningView({
   tasks,
   focusBlocks,
   goals,
+  courses,
   externalEvents,
   onToggleTask,
   onScheduleTaskDay,
+  onUpdateTask,
+  onDeleteTask,
   onCreateGoal,
   onUpdateGoalMilestones,
   onIncrementGoalEffort,
@@ -62,6 +87,9 @@ export function PlanningView({
   const [newPillar, setNewPillar] = useState<LifePillar>('Vidya');
   const [newTargetBlocks, setNewTargetBlocks] = useState(24);
   const [newTargetDate, setNewTargetDate] = useState('');
+  const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [dragOverDayKey, setDragOverDayKey] = useState<string | null>(null);
+  const [editingTask, setEditingTask] = useState<TaskItem | null>(null);
 
   // Rolling 7 days for Weekly Board
   const weekDays = useMemo(() => {
@@ -160,13 +188,18 @@ export function PlanningView({
                 key={h.id}
                 type="button"
                 onClick={() => setTab(h.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                  tab === h.id
-                    ? 'bg-[#FFFDF9] text-[#1E221F] shadow-xs'
-                    : 'text-[#5E635C] hover:text-[#1E221F]'
+                className={`relative px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  tab === h.id ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
                 }`}
               >
-                {h.label}
+                {tab === h.id && (
+                  <motion.span
+                    layoutId="planning-tab-pill"
+                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                    className="absolute inset-0 bg-[#FFFDF9] rounded-md shadow-xs"
+                  />
+                )}
+                <span className="relative z-10">{h.label}</span>
               </button>
             ))}
           </div>
@@ -281,13 +314,16 @@ export function PlanningView({
       {/* TAB 1: Weekly Rolling 7-Day Capacity Board */}
       {tab === 'weekly' && (
         <div className="space-y-6">
+          <div className="flex items-center justify-between text-xs text-[#5E635C]">
+            <span>Drag any task across days to update its due date · Click a task to edit details</span>
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
             {weekDays.map((day) => {
               const dayTasks = tasks.filter(
                 (t) =>
                   t.scheduledDay === day.key ||
                   t.dueDate === day.key ||
-                  (day.isToday && t.horizon === 'today' && !t.scheduledDay)
+                  (day.isToday && t.horizon === 'today' && !t.scheduledDay && !t.dueDate)
               );
               const dayBlocks = focusBlocks.filter(
                 (b) => b.dateKey === day.key && b.status !== 'cancelled'
@@ -296,12 +332,36 @@ export function PlanningView({
                 (e) => e.startIso.slice(0, 10) === day.key
               );
               const plannedMins = dayBlocks.reduce((acc, b) => acc + b.durationMins, 0);
+              const isDropTarget = dragOverDayKey === day.key;
 
               return (
                 <div
                   key={day.key}
-                  className={`bg-[#FFFDF9] border rounded-xl p-4 flex flex-col gap-3 min-h-[280px] ${
-                    day.isToday ? 'border-[#2D4A3E]' : 'border-[#E2DBD0]'
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverDayKey !== day.key) setDragOverDayKey(day.key);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setDragOverDayKey((prev) => (prev === day.key ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const droppedId = e.dataTransfer.getData('text/plain') || draggedTaskId;
+                    setDragOverDayKey(null);
+                    setDraggedTaskId(null);
+                    if (droppedId) {
+                      void onScheduleTaskDay(droppedId, day.key);
+                    }
+                  }}
+                  className={`bg-[#FFFDF9] border rounded-xl p-4 flex flex-col gap-3 min-h-[280px] transition-all duration-150 ${
+                    isDropTarget
+                      ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/25 bg-[#E5EFE9]/35 scale-[1.01]'
+                      : day.isToday
+                        ? 'border-[#2D4A3E]'
+                        : 'border-[#E2DBD0]'
                   }`}
                 >
                   <div className="flex items-baseline justify-between border-b border-[#EFEAE0] pb-2">
@@ -339,29 +399,57 @@ export function PlanningView({
                     ))}
 
                     {dayTasks.map((t) => (
-                      <button
+                      <div
                         key={t.id}
-                        type="button"
-                        onClick={() => void onToggleTask(t)}
-                        className="w-full text-left flex items-start gap-2 py-1 text-xs group"
+                        draggable
+                        onDragStart={(e) => {
+                          setDraggedTaskId(t.id);
+                          e.dataTransfer.setData('text/plain', t.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                        }}
+                        onDragEnd={() => {
+                          setDraggedTaskId(null);
+                          setDragOverDayKey(null);
+                        }}
+                        className={`group flex items-start gap-1.5 p-1.5 rounded-lg border transition-all cursor-grab active:cursor-grabbing ${
+                          draggedTaskId === t.id
+                            ? 'opacity-45 border-dashed border-[#2D4A3E] bg-[#F7F4EC]'
+                            : 'border-transparent hover:border-[#E2DBD0] hover:bg-[#F7F4EC]'
+                        }`}
                       >
-                        <span
-                          className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onToggleTask(t);
+                          }}
+                          aria-label={t.status === 'done' ? 'Reopen task' : 'Complete task'}
+                          className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-colors ${
                             t.status === 'done'
                               ? 'bg-[#2D4A3E] border-[#2D4A3E] text-[#FFFDF9]'
-                              : 'border-[#C5BDB0] group-hover:border-[#2D4A3E]'
+                              : 'border-[#C5BDB0] hover:border-[#2D4A3E]'
                           }`}
                         >
                           {t.status === 'done' && <Check className="w-2.5 h-2.5" />}
-                        </span>
-                        <span
-                          className={
-                            t.status === 'done' ? 'line-through text-[#5E635C]' : 'text-[#1E221F]'
-                          }
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingTask(t)}
+                          className="flex-1 text-left text-xs min-w-0"
                         >
-                          {t.title}
-                        </span>
-                      </button>
+                          <span
+                            className={`block leading-snug ${
+                              t.status === 'done'
+                                ? 'line-through text-[#5E635C]'
+                                : 'text-[#1E221F] group-hover:text-[#2D4A3E]'
+                            }`}
+                          >
+                            {t.title}
+                          </span>
+                          <span className="text-[10px] text-[#5E635C]">{t.pillar}</span>
+                        </button>
+                        <GripVertical className="w-3 h-3 text-[#C5BDB0] opacity-0 group-hover:opacity-100 shrink-0 mt-0.5 transition-opacity" />
+                      </div>
                     ))}
                   </div>
                 </div>
@@ -374,18 +462,37 @@ export function PlanningView({
             <h2 className="font-editorial text-lg font-medium">Unscheduled This Week & Backlog</h2>
             <div className="divide-y divide-[#EFEAE0]">
               {tasks
-                .filter((t) => t.status === 'todo' && !t.scheduledDay && t.horizon !== 'today')
+                .filter((t) => t.status === 'todo' && !t.scheduledDay && !t.dueDate && t.horizon !== 'today')
                 .map((task) => (
                   <div
                     key={task.id}
-                    className="py-2.5 flex flex-wrap items-center justify-between gap-3"
+                    draggable
+                    onDragStart={(e) => {
+                      setDraggedTaskId(task.id);
+                      e.dataTransfer.setData('text/plain', task.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragEnd={() => {
+                      setDraggedTaskId(null);
+                      setDragOverDayKey(null);
+                    }}
+                    className="py-2.5 px-2 -mx-2 rounded-lg flex flex-wrap items-center justify-between gap-3 hover:bg-[#F7F4EC] transition-colors cursor-grab active:cursor-grabbing"
                   >
-                    <div className="min-w-0">
-                      <p className="text-sm text-[#1E221F]">{task.title}</p>
-                      <p className="text-xs text-[#5E635C]">
-                        {task.pillar} · {task.horizon}
-                      </p>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingTask(task)}
+                      className="min-w-0 text-left flex items-center gap-2.5 flex-1"
+                    >
+                      <GripVertical className="w-3.5 h-3.5 text-[#C5BDB0] shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-sm text-[#1E221F] hover:text-[#2D4A3E] truncate">
+                          {task.title}
+                        </p>
+                        <p className="text-xs text-[#5E635C]">
+                          {task.pillar} · {task.horizon}
+                        </p>
+                      </div>
+                    </button>
                     <select
                       value=""
                       onChange={(e) => {
@@ -402,7 +509,7 @@ export function PlanningView({
                     </select>
                   </div>
                 ))}
-              {tasks.filter((t) => t.status === 'todo' && !t.scheduledDay && t.horizon !== 'today')
+              {tasks.filter((t) => t.status === 'todo' && !t.scheduledDay && !t.dueDate && t.horizon !== 'today')
                 .length === 0 && (
                 <p className="text-sm text-[#5E635C] py-3">
                   All active tasks are scheduled. Add tasks to Backlog or This Week via + Quick Add.
@@ -687,6 +794,19 @@ export function PlanningView({
           })}
         </div>
       )}
+
+      <AnimatePresence>
+        {editingTask && (
+          <TaskEditModal
+            task={editingTask}
+            goals={goals}
+            courses={courses}
+            onSave={onUpdateTask}
+            onDelete={onDeleteTask}
+            onClose={() => setEditingTask(null)}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

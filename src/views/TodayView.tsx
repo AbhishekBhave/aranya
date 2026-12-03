@@ -33,8 +33,10 @@ import type {
   TaskItem,
   UserProfile,
 } from '../types/aranya';
+import { AnimatePresence } from 'motion/react';
 import { getTodayKey, UPANISHADIC_REFLECTIONS } from '../lib/firestore';
 import { BinduMark, LotusDivider } from '../components/SacredMotifs';
+import { TaskEditModal } from '../components/TaskEditModal';
 
 interface TodayViewProps {
   profile: UserProfile | null;
@@ -56,6 +58,24 @@ interface TodayViewProps {
   onToggleHabit: (habitId: string) => Promise<void>;
   onToggleSankalpa: (taskId: string) => Promise<void>;
   onTogglePersonalTask: (task: TaskItem) => Promise<void>;
+  onUpdateTask: (
+    taskId: string,
+    patch: Partial<
+      Pick<
+        TaskItem,
+        | 'title'
+        | 'notes'
+        | 'status'
+        | 'horizon'
+        | 'pillar'
+        | 'dueDate'
+        | 'scheduledDay'
+        | 'goalId'
+        | 'courseId'
+      >
+    >
+  ) => Promise<void>;
+  onDeleteTask: (taskId: string) => Promise<void>;
   onQuickAddTask: (title: string, pillar: LifePillar) => Promise<void>;
   onQuickAddFocusBlock: (title: string, startTime: string, durationMins: number) => Promise<void>;
   onPushBlockToGoogleCal: (block: FocusBlock) => void;
@@ -79,6 +99,7 @@ export function TodayView({
   todayLog,
   tasks,
   focusBlocks,
+  goals,
   courses,
   lifeLessons,
   importedEvents,
@@ -93,6 +114,8 @@ export function TodayView({
   onToggleHabit,
   onToggleSankalpa,
   onTogglePersonalTask,
+  onUpdateTask,
+  onDeleteTask,
   onQuickAddTask,
   onQuickAddFocusBlock,
   onPushBlockToGoogleCal,
@@ -118,6 +141,7 @@ export function TodayView({
   const [blockTitle, setBlockTitle] = useState('');
   const [blockStart, setBlockStart] = useState('09:30');
   const [blockDuration, setBlockDuration] = useState(90);
+  const [editingTask, setEditingTask] = useState<TaskItem | null>(null);
 
   const formattedDate = useMemo(() => {
     return new Date().toLocaleDateString('en-US', {
@@ -495,28 +519,48 @@ export function TodayView({
                 maxLength={200}
                 className="w-full px-3 py-2 text-sm bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
               />
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="time"
                   value={blockStart}
                   onChange={(e) => setBlockStart(e.target.value)}
                   className="px-3 py-1.5 text-xs tabular-nums-mono bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg"
                 />
-                <select
-                  value={blockDuration}
-                  onChange={(e) => setBlockDuration(Number(e.target.value))}
-                  className="px-3 py-1.5 text-xs tabular-nums-mono bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg"
-                >
-                  <option value={60}>60 min</option>
-                  <option value={90}>90 min</option>
-                  <option value={120}>120 min</option>
-                </select>
+                <div className="flex items-center gap-1 bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg px-2.5 py-1.5">
+                  <input
+                    type="number"
+                    min={5}
+                    max={240}
+                    step={5}
+                    value={blockDuration}
+                    onChange={(e) => setBlockDuration(Math.max(5, Math.min(240, Number(e.target.value) || 5)))}
+                    aria-label="Focus block duration in minutes"
+                    className="w-12 text-xs tabular-nums-mono bg-transparent focus:outline-none text-[#1E221F]"
+                  />
+                  <span className="text-[11px] text-[#5E635C]">min</span>
+                </div>
                 <button
                   type="submit"
                   className="ml-auto px-3.5 py-1.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-lg whitespace-nowrap"
                 >
                   Add Block
                 </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[25, 45, 60, 90, 120].map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => setBlockDuration(mins)}
+                    className={`px-2 py-0.5 text-[11px] tabular-nums-mono rounded-md border transition-colors ${
+                      blockDuration === mins
+                        ? 'bg-[#2D4A3E] text-[#FFFDF9] border-[#2D4A3E]'
+                        : 'bg-[#FFFDF9] text-[#5E635C] border-[#E2DBD0] hover:border-[#2D4A3E]'
+                    }`}
+                  >
+                    {mins}m
+                  </button>
+                ))}
               </div>
             </form>
           )}
@@ -724,12 +768,16 @@ export function TodayView({
                         >
                           {task.status === 'done' && <Check className="w-3 h-3" />}
                         </button>
-                        <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setEditingTask(task)}
+                          className="min-w-0 text-left group/title"
+                        >
                           <p
-                            className={`text-sm ${
+                            className={`text-sm transition-colors ${
                               task.status === 'done'
                                 ? 'line-through text-[#5E635C]'
-                                : 'text-[#1E221F]'
+                                : 'text-[#1E221F] group-hover/title:text-[#2D4A3E]'
                             }`}
                           >
                             {task.title}
@@ -740,7 +788,7 @@ export function TodayView({
                             {task.dueDate ? ` · Due ${task.dueDate}` : ''}
                             {task.focusMinutesLogged > 0 ? ` · ${task.focusMinutesLogged}m` : ''}
                           </p>
-                        </div>
+                        </button>
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -942,6 +990,19 @@ export function TodayView({
           </section>
         </div>
       </div>
+
+      <AnimatePresence>
+        {editingTask && (
+          <TaskEditModal
+            task={editingTask}
+            goals={goals}
+            courses={courses}
+            onSave={onUpdateTask}
+            onDelete={onDeleteTask}
+            onClose={() => setEditingTask(null)}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

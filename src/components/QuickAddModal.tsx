@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
+import { motion } from 'motion/react';
 import {
   LIFE_PILLARS,
   NOTE_COLLECTIONS,
@@ -9,6 +10,7 @@ import {
   type NoteCollection,
 } from '../types/aranya';
 import { getTodayKey } from '../lib/firestore';
+import { AnimatedModal } from './MotionPrimitives';
 
 type QuickAddKind = 'task' | 'block' | 'goal' | 'course' | 'lesson' | 'note';
 
@@ -173,13 +175,8 @@ export function QuickAddModal({
   ];
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-[#1E221F]/40 flex items-center justify-center p-4 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Quick Add"
-    >
-      <div className="w-full max-w-xl bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-5">
+    <AnimatedModal onClose={onClose} ariaLabel="Quick Add">
+      <div className="p-6 space-y-5">
         <div className="flex items-center justify-between gap-4">
           <h2 className="font-editorial text-xl font-medium">Add to Aranya</h2>
           <button
@@ -199,13 +196,18 @@ export function QuickAddModal({
               key={t.id}
               type="button"
               onClick={() => setKind(t.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                kind === t.id
-                  ? 'bg-[#FFFDF9] text-[#1E221F] shadow-xs'
-                  : 'text-[#5E635C] hover:text-[#1E221F]'
+              className={`relative px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                kind === t.id ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
               }`}
             >
-              {t.label}
+              {kind === t.id && (
+                <motion.span
+                  layoutId="quickadd-tab-pill"
+                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  className="absolute inset-0 bg-[#FFFDF9] rounded-md shadow-xs"
+                />
+              )}
+              <span className="relative z-10">{t.label}</span>
             </button>
           ))}
         </div>
@@ -318,8 +320,8 @@ export function QuickAddModal({
             )}
 
             {kind === 'block' && (
-              <div>
-                <label className="block text-xs font-medium text-[#5E635C] mb-1.5">Start Time & Duration</label>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[#5E635C]">Start Time & Duration</label>
                 <div className="flex gap-2">
                   <input
                     type="time"
@@ -327,15 +329,37 @@ export function QuickAddModal({
                     onChange={(e) => setStartTime(e.target.value)}
                     className="flex-1 px-3 py-2 text-sm tabular-nums-mono bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg"
                   />
-                  <select
-                    value={durationMins}
-                    onChange={(e) => setDurationMins(Number(e.target.value))}
-                    className="px-3 py-2 text-sm tabular-nums-mono bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg"
-                  >
-                    <option value={60}>60m</option>
-                    <option value={90}>90m</option>
-                    <option value={120}>120m</option>
-                  </select>
+                  <div className="flex items-center gap-1 px-3 py-2 bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg">
+                    <input
+                      type="number"
+                      min={5}
+                      max={240}
+                      step={5}
+                      value={durationMins}
+                      onChange={(e) =>
+                        setDurationMins(Math.max(5, Math.min(240, Number(e.target.value) || 5)))
+                      }
+                      aria-label="Duration in minutes"
+                      className="w-12 text-sm tabular-nums-mono bg-transparent focus:outline-none text-[#1E221F]"
+                    />
+                    <span className="text-xs text-[#5E635C]">min</span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {[25, 45, 60, 90, 120].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setDurationMins(m)}
+                      className={`px-2 py-0.5 text-[11px] tabular-nums-mono rounded border transition-colors ${
+                        durationMins === m
+                          ? 'bg-[#2D4A3E] text-[#FFFDF9] border-[#2D4A3E]'
+                          : 'bg-[#F7F4EC] text-[#5E635C] border-[#E2DBD0] hover:border-[#2D4A3E]'
+                      }`}
+                    >
+                      {m}m
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -526,6 +550,6 @@ export function QuickAddModal({
           </div>
         </form>
       </div>
-    </div>
+    </AnimatedModal>
   );
 }

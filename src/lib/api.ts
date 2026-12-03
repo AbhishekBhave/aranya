@@ -251,7 +251,8 @@ export async function parseIcsTextOnServer(icsText: string): Promise<{
 async function consumeSseStream(
   url: string,
   body: Record<string, unknown>,
-  onChunk: (text: string) => void
+  onChunk: (text: string) => void,
+  signal?: AbortSignal
 ): Promise<string> {
   const headers = await buildAuthHeaders();
   const res = await fetch(url, {
@@ -259,6 +260,7 @@ async function consumeSseStream(
     headers,
     body: JSON.stringify(body),
     credentials: 'include',
+    signal,
   });
 
   if (!res.ok) {
@@ -307,9 +309,10 @@ export function streamGeminiChat(
     message: string;
     workspaceContext?: string;
   },
-  onChunk: (accumulatedText: string) => void
+  onChunk: (accumulatedText: string) => void,
+  signal?: AbortSignal
 ): Promise<string> {
-  return consumeSseStream('/api/gemini/chat', params, onChunk);
+  return consumeSseStream('/api/gemini/chat', params, onChunk, signal);
 }
 
 export function streamNotebookQuery(
@@ -319,9 +322,10 @@ export function streamNotebookQuery(
     history: { role: 'user' | 'assistant'; content: string }[];
     question: string;
   },
-  onChunk: (accumulatedText: string) => void
+  onChunk: (accumulatedText: string) => void,
+  signal?: AbortSignal
 ): Promise<string> {
-  return consumeSseStream('/api/gemini/notebook/query', params, onChunk);
+  return consumeSseStream('/api/gemini/notebook/query', params, onChunk, signal);
 }
 
 export async function generateNotebookStudioArtifact(params: {
@@ -344,4 +348,55 @@ export async function generateNotebookStudioArtifact(params: {
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || 'Could not generate studio synthesis');
   return data;
+}
+
+export async function extractNoteFromFile(params: {
+  filename: string;
+  mimeType: string;
+  base64Data: string;
+}): Promise<{ title: string; content: string }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/notes/extract', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+    credentials: 'include',
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not extract note from file');
+  return data as { title: string; content: string };
+}
+
+export async function syncNotebookDocToDrive(params: {
+  title: string;
+  content: string;
+}): Promise<{
+  synced: boolean;
+  updated: boolean;
+  file: { id: string; name: string; webViewLink?: string };
+}> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/google/drive/sync-notebook-doc', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+    credentials: 'include',
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not sync doc to Google Drive');
+  return data;
+}
+
+export async function exportDriveDocContent(
+  fileId: string
+): Promise<{ id: string; title: string; content: string }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch(`/api/google/drive/export-doc/${encodeURIComponent(fileId)}`, {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not import doc from Google Drive');
+  return data as { id: string; title: string; content: string };
 }

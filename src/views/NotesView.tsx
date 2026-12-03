@@ -2,14 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import {
   ArrowUpRight,
+  Download,
   Eye,
   FolderOpen,
   HardDrive,
   Link2,
+  Loader2,
   Pencil,
   Plus,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -22,6 +25,7 @@ import {
   type NoteCollection,
   type NoteItem,
 } from '../types/aranya';
+import { exportDriveDocContent, extractNoteFromFile } from '../lib/api';
 
 interface NotesViewProps {
   showDevanagari: boolean;
@@ -72,6 +76,11 @@ export function NotesView({
   const [previewMode, setPreviewMode] = useState(false);
   const [showDriveDrawer, setShowDriveDrawer] = useState(false);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [dragOverUpload, setDragOverUpload] = useState(false);
+  const [importingDriveId, setImportingDriveId] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Local editor draft state for instant typing + debounced Firestore sync
   const [draftTitle, setDraftTitle] = useState('');
@@ -127,6 +136,86 @@ export function NotesView({
     setPreviewMode(false);
   };
 
+  const handleUploadFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setUploadingFiles(true);
+    setUploadError(null);
+    const col: NoteCollection =
+      collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
+
+    try {
+      let lastId: string | null = null;
+      for (const file of Array.from(fileList)) {
+        const lower = file.name.toLowerCase();
+        const isPlainText =
+          file.type.startsWith('text/') ||
+          lower.endsWith('.md') ||
+          lower.endsWith('.txt') ||
+          lower.endsWith('.csv') ||
+          lower.endsWith('.json');
+
+        let title = file.name.replace(/\.[^/.]+$/, '') || 'Uploaded Note';
+        let content = '';
+
+        if (isPlainText) {
+          content = (await file.text()).slice(0, 48000);
+        } else {
+          const buffer = await file.arrayBuffer();
+          const bytes = new Uint8Array(buffer);
+          let binary = '';
+          const chunkSize = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+          }
+          const base64Data = btoa(binary);
+          const extracted = await extractNoteFromFile({
+            filename: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            base64Data,
+          });
+          title = extracted.title;
+          content = extracted.content;
+        }
+
+        lastId = await onCreateNote({
+          title,
+          collection: col,
+          content,
+        });
+      }
+      if (lastId) {
+        setSelectedId(lastId);
+        setPreviewMode(true);
+      }
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Failed to upload note file.');
+    } finally {
+      setUploadingFiles(false);
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
+    }
+  };
+
+  const handleImportDriveAsNote = async (file: DriveFileItem) => {
+    setImportingDriveId(file.id);
+    setUploadError(null);
+    const col: NoteCollection =
+      collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
+    try {
+      const exported = await exportDriveDocContent(file.id);
+      const id = await onCreateNote({
+        title: exported.title || file.name,
+        collection: col,
+        content: exported.content,
+      });
+      setSelectedId(id);
+      setPreviewMode(true);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Could not import Google Drive doc.');
+    } finally {
+      setImportingDriveId(null);
+    }
+  };
+
   const handleAttachDriveFile = async (file: DriveFileItem) => {
     if (!activeNote) return;
     if (activeNote.driveAttachments.some((a) => a.id === file.id)) return;
@@ -171,7 +260,28 @@ export function NotesView({
           <h1 className="font-editorial text-3xl font-medium text-[#1E221F]">Notes</h1>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={uploadInputRef}
+            type="file"
+            multiple
+            accept=".md,.txt,.csv,.json,.pdf,.docx,.html,text/plain,text/markdown,application/pdf"
+            onChange={(e) => void handleUploadFiles(e.target.files)}
+            className="hidden"
+          />
+          <button
+            type="button"
+            disabled={uploadingFiles}
+            onClick={() => uploadInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border bg-[#FFFDF9] border-[#E2DBD0] text-[#1E221F] hover:bg-[#EFEAE0] transition-colors whitespace-nowrap disabled:opacity-60"
+          >
+            {uploadingFiles ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Upload className="w-3.5 h-3.5" />
+            )}
+            {uploadingFiles ? 'Importing...' : 'Upload Note'}
+          </button>
           <button
             type="button"
             onClick={() => setShowDriveDrawer((s) => !s)}
@@ -195,6 +305,15 @@ export function NotesView({
         </div>
       </div>
 
+      {uploadError && (
+        <div className="px-4 py-2.5 text-xs text-[#B03A3A] bg-[#F6E9E4] border border-[#E2DBD0] rounded-lg flex items-center justify-between">
+          <span>{uploadError}</span>
+          <button type="button" onClick={() => setUploadError(null)} className="hover:underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Collection Tabs */}
       <div className="flex flex-wrap items-center gap-1.5">
         {(['All', ...NOTE_COLLECTIONS] as (NoteCollection | 'All')[]).map((col) => (
@@ -215,15 +334,33 @@ export function NotesView({
 
       {/* Two-Pane Writing Workspace (+ optional Google Drive Reference Drawer) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Note Index */}
-        <aside className="lg:col-span-4 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-4 space-y-3">
+        {/* Left Note Index (also accepts drag-and-drop file uploads) */}
+        <aside
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragOverUpload) setDragOverUpload(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+              setDragOverUpload(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOverUpload(false);
+            void handleUploadFiles(e.dataTransfer.files);
+          }}
+          className={`lg:col-span-4 bg-[#FFFDF9] border rounded-xl p-4 space-y-3 transition-colors ${
+            dragOverUpload ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/20 bg-[#E5EFE9]/30' : 'border-[#E2DBD0]'
+          }`}
+        >
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[#5E635C] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search notes..."
+              placeholder="Search or drop .md / .txt / .pdf files..."
               className="w-full pl-8 pr-3 py-2 text-xs bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
             />
           </div>
@@ -483,18 +620,33 @@ export function NotesView({
                         {file.name}
                         <ArrowUpRight className="w-3 h-3 shrink-0" />
                       </a>
-                      <div className="flex items-center justify-between text-[11px] text-[#5E635C]">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#5E635C]">
                         <span>{file.modifiedTime ? file.modifiedTime.slice(0, 10) : 'Drive'}</span>
-                        {activeNote && (
+                        <div className="flex items-center gap-2.5">
                           <button
                             type="button"
-                            disabled={alreadyAttached}
-                            onClick={() => void handleAttachDriveFile(file)}
-                            className="text-[#2D4A3E] font-medium hover:underline disabled:opacity-45"
+                            disabled={importingDriveId === file.id}
+                            onClick={() => void handleImportDriveAsNote(file)}
+                            className="inline-flex items-center gap-1 text-[#A84B2F] font-medium hover:underline disabled:opacity-45"
                           >
-                            {alreadyAttached ? 'Attached' : '+ Attach'}
+                            {importingDriveId === file.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Download className="w-3 h-3" />
+                            )}
+                            Import Note
                           </button>
-                        )}
+                          {activeNote && (
+                            <button
+                              type="button"
+                              disabled={alreadyAttached}
+                              onClick={() => void handleAttachDriveFile(file)}
+                              className="text-[#2D4A3E] font-medium hover:underline disabled:opacity-45"
+                            >
+                              {alreadyAttached ? 'Attached' : '+ Attach'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );

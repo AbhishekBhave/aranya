@@ -11,7 +11,7 @@ async function startServer() {
   const PORT = 3000;
 
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '10mb' }));
   app.use(cookieParser());
 
   // Health check

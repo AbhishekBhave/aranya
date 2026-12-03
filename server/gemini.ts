@@ -282,5 +282,85 @@ ${sourceBlock}`;
     }
   );
 
+  // --- Extract Note Content from Uploaded File (PDF / Text / Markdown) ---
+  router.post(
+    '/api/notes/extract',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { filename, mimeType, base64Data } = req.body as {
+        filename?: string;
+        mimeType?: string;
+        base64Data?: string;
+      };
+
+      if (!filename || !base64Data) {
+        res.status(400).json({ error: 'filename and base64Data are required.' });
+        return;
+      }
+
+      const cleanTitle = filename.replace(/\.[^/.]+$/, '').slice(0, 180) || 'Imported Note';
+
+      // Fast path for plain text / markdown / csv / json
+      const lowerName = filename.toLowerCase();
+      if (
+        mimeType?.startsWith('text/') ||
+        lowerName.endsWith('.md') ||
+        lowerName.endsWith('.txt') ||
+        lowerName.endsWith('.csv') ||
+        lowerName.endsWith('.json')
+      ) {
+        const text = Buffer.from(base64Data, 'base64').toString('utf8').slice(0, 48000);
+        res.json({ title: cleanTitle, content: text });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({ error: 'Gemini API key is required to extract PDF/document files.' });
+        return;
+      }
+
+      try {
+        const resolvedMime =
+          mimeType && mimeType !== 'application/octet-stream'
+            ? mimeType
+            : lowerName.endsWith('.pdf')
+              ? 'application/pdf'
+              : 'application/octet-stream';
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: resolvedMime,
+                    data: base64Data,
+                  },
+                },
+                {
+                  text: 'Extract and convert the full contents of this document into clean, well-structured Markdown notes. Preserve headings, lists, code blocks, and key details accurately without adding commentary.',
+                },
+              ],
+            },
+          ],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+
+        res.json({
+          title: cleanTitle,
+          content: (response.text || '').slice(0, 48000),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Document extraction failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
   return router;
 }

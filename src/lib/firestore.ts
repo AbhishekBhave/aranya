@@ -321,7 +321,8 @@ export async function updateTaskSchedule(
   uid: string,
   taskId: string,
   horizon: 'today' | 'week' | 'backlog',
-  scheduledDay?: string
+  scheduledDay?: string,
+  dueDate?: string
 ): Promise<void> {
   const path = `users/${uid}/tasks/${taskId}`;
   try {
@@ -330,9 +331,46 @@ export async function updateTaskSchedule(
       stripUndefined({
         horizon,
         scheduledDay: scheduledDay ?? '',
+        dueDate: dueDate !== undefined ? dueDate : undefined,
         updatedAt: serverTimestamp(),
       })
     );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateTaskDetails(
+  uid: string,
+  taskId: string,
+  patch: Partial<
+    Pick<
+      TaskItem,
+      | 'title'
+      | 'notes'
+      | 'status'
+      | 'horizon'
+      | 'pillar'
+      | 'dueDate'
+      | 'scheduledDay'
+      | 'goalId'
+      | 'courseId'
+    >
+  >
+): Promise<void> {
+  const path = `users/${uid}/tasks/${taskId}`;
+  try {
+    const cleanPatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (patch.title !== undefined) cleanPatch.title = patch.title.trim().slice(0, LIMITS.TASK_TITLE_MAX);
+    if (patch.notes !== undefined) cleanPatch.notes = patch.notes.slice(0, LIMITS.TASK_NOTES_MAX);
+    if (patch.status !== undefined) cleanPatch.status = patch.status;
+    if (patch.horizon !== undefined) cleanPatch.horizon = patch.horizon;
+    if (patch.pillar !== undefined) cleanPatch.pillar = patch.pillar;
+    if (patch.dueDate !== undefined) cleanPatch.dueDate = patch.dueDate;
+    if (patch.scheduledDay !== undefined) cleanPatch.scheduledDay = patch.scheduledDay;
+    if (patch.goalId !== undefined) cleanPatch.goalId = patch.goalId;
+    if (patch.courseId !== undefined) cleanPatch.courseId = patch.courseId;
+    await updateDoc(doc(db, 'users', uid, 'tasks', taskId), cleanPatch);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }

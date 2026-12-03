@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { User } from 'firebase/auth';
+import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import {
   BookOpen,
   Compass,
@@ -37,6 +38,7 @@ import {
   deleteLifeLesson,
   deleteNote,
   deleteNotebook,
+  deleteTask,
   ensureUserProfile,
   getTodayKey,
   makeSafeId,
@@ -72,6 +74,7 @@ import {
   updateReleasedTriageIds,
   updateSankalpaIds,
   updateSchoolSyncEmail,
+  updateTaskDetails,
   updateTaskSchedule,
 } from './lib/firestore';
 import {
@@ -105,6 +108,7 @@ import type {
   UserProfile,
 } from './types/aranya';
 import { BinduMark, GoogleLogoSvg, LotusDivider } from './components/SacredMotifs';
+import { ARANYA_SPRING, PageTransition } from './components/MotionPrimitives';
 import { EkagrataFocusMode } from './components/EkagrataFocusMode';
 import { SandhyaModal } from './components/SandhyaModal';
 import { QuickAddModal } from './components/QuickAddModal';
@@ -753,6 +757,7 @@ export default function App() {
   }
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="min-h-screen bg-[#F7F4EC] text-[#1E221F] flex">
       {/* Desktop Sidebar (248px) */}
       <aside className="hidden md:flex md:flex-col w-[248px] shrink-0 bg-[#EFEAE0] border-r border-[#E2DBD0] min-h-screen sticky top-0 h-screen justify-between">
@@ -779,18 +784,25 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveNav(item.id)}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors ${
+                  className={`relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors ${
                     active
-                      ? 'bg-[#E5EFE9] text-[#1E221F] font-medium'
+                      ? 'text-[#1E221F] font-medium'
                       : 'text-[#5E635C] hover:text-[#1E221F] hover:bg-[#E2DBD0]/55'
                   }`}
                 >
-                  <span className="flex items-center gap-2.5 whitespace-nowrap">
+                  {active && (
+                    <motion.span
+                      layoutId="nav-active-pill"
+                      transition={ARANYA_SPRING}
+                      className="absolute inset-0 bg-[#E5EFE9] rounded-lg"
+                    />
+                  )}
+                  <span className="relative z-10 flex items-center gap-2.5 whitespace-nowrap">
                     <Icon className={`w-4 h-4 ${active ? 'text-[#2D4A3E]' : 'text-[#5E635C]'}`} />
                     {item.label}
                   </span>
                   {showDevanagari && (
-                    <span className="font-devanagari text-[11px] text-[#5E635C]/75">
+                    <span className="relative z-10 font-devanagari text-[11px] text-[#5E635C]/75">
                       {item.devanagari}
                     </span>
                   )}
@@ -920,7 +932,9 @@ export default function App() {
 
         {/* Active View Viewport */}
         <main className="flex-1 w-full max-w-[1240px] mx-auto px-5 md:px-8 pt-7">
+          <AnimatePresence mode="wait">
           {activeNav === 'today' && (
+            <PageTransition key="today">
             <TodayView
               profile={profile}
               todayLog={todayLog}
@@ -947,6 +961,14 @@ export default function App() {
               }
               onToggleSankalpa={handleToggleSankalpa}
               onTogglePersonalTask={handleTogglePersonalTask}
+              onUpdateTask={async (taskId, patch) => {
+                await updateTaskDetails(user.uid, taskId, patch);
+                showToast('Task updated.', 'success');
+              }}
+              onDeleteTask={async (taskId) => {
+                await deleteTask(user.uid, taskId);
+                showToast('Task deleted.');
+              }}
               onQuickAddTask={async (title, pillar) => {
                 await createTask(user.uid, { title, pillar, horizon: 'today' });
                 showToast('Task added to Today.', 'success');
@@ -994,19 +1016,36 @@ export default function App() {
               onReleaseTriage={handleReleaseTriage}
               onOpenSandhya={() => setShowSandhya(true)}
             />
+            </PageTransition>
           )}
 
           {activeNav === 'planning' && (
+            <PageTransition key="planning">
             <PlanningView
               showDevanagari={showDevanagari}
               tasks={tasks}
               focusBlocks={focusBlocks}
               goals={goals}
+              courses={courses}
               externalEvents={feed?.events || []}
               onToggleTask={handleTogglePersonalTask}
               onScheduleTaskDay={async (taskId, dayKey) => {
-                await updateTaskSchedule(user.uid, taskId, 'week', dayKey);
-                showToast(`Scheduled for ${dayKey}.`);
+                await updateTaskSchedule(
+                  user.uid,
+                  taskId,
+                  dayKey === todayKey ? 'today' : 'week',
+                  dayKey,
+                  dayKey
+                );
+                showToast(`Due date moved to ${dayKey}.`, 'success');
+              }}
+              onUpdateTask={async (taskId, patch) => {
+                await updateTaskDetails(user.uid, taskId, patch);
+                showToast('Task updated.', 'success');
+              }}
+              onDeleteTask={async (taskId) => {
+                await deleteTask(user.uid, taskId);
+                showToast('Task deleted.');
               }}
               onCreateGoal={async (input) => {
                 await createGoal(user.uid, input);
@@ -1048,9 +1087,11 @@ export default function App() {
                 });
               }}
             />
+            </PageTransition>
           )}
 
           {activeNav === 'study' && (
+            <PageTransition key="study">
             <StudyWisdomView
               showDevanagari={showDevanagari}
               courses={courses}
@@ -1113,9 +1154,11 @@ export default function App() {
                 showToast('Life lesson removed.');
               }}
             />
+            </PageTransition>
           )}
 
           {activeNav === 'notes' && (
+            <PageTransition key="notes">
             <NotesView
               showDevanagari={showDevanagari}
               notes={notes}
@@ -1131,9 +1174,11 @@ export default function App() {
                 showToast('Note deleted.');
               }}
             />
+            </PageTransition>
           )}
 
           {activeNav === 'notebook' && (
+            <PageTransition key="notebook">
             <NotebookChatView
               showDevanagari={showDevanagari}
               notebooks={notebooks}
@@ -1145,6 +1190,8 @@ export default function App() {
               tasks={tasks}
               sankalpaIds={profile?.sankalpaIds || []}
               externalTriage={feed?.triage || []}
+              driveFiles={feed?.driveFiles || []}
+              googleConnected={Boolean(feed?.health.google.connected)}
               selectedNotebookId={selectedNotebookId}
               onSelectNotebookId={setSelectedNotebookId}
               onCreateNotebook={(title) => createNotebook(user.uid, { title })}
@@ -1165,6 +1212,10 @@ export default function App() {
                 await createNote(user.uid, { title, content, collection });
                 showToast(`Saved "${title}" to Notes.`, 'success');
               }}
+              onCreateTaskFromChat={async (title) => {
+                await createTask(user.uid, { title, pillar: 'Vidya', horizon: 'today' });
+                showToast(`Created task "${title.slice(0, 40)}..."`, 'success');
+              }}
               onCreateChat={(title) => createAiChat(user.uid, title, true)}
               onUpdateChatMessages={(id, messages, title) =>
                 updateAiChatMessages(user.uid, id, messages, title)
@@ -1178,9 +1229,11 @@ export default function App() {
               }}
               onNotify={(msg, tone) => showToast(msg, tone)}
             />
+            </PageTransition>
           )}
 
           {activeNav === 'integrations' && (
+            <PageTransition key="integrations">
             <IntegrationsView
               user={user}
               profile={profile}
@@ -1209,7 +1262,9 @@ export default function App() {
               onSignOut={signOutAranya}
               onNotify={(msg, tone) => showToast(msg, tone)}
             />
+            </PageTransition>
           )}
+          </AnimatePresence>
         </main>
       </div>
 
@@ -1394,28 +1449,36 @@ export default function App() {
       )}
 
       {/* Quiet Bottom-Right Toast with 5-second Undo */}
-      {toast && (
-        <div
-          className="fixed bottom-5 right-5 z-50 max-w-sm bg-[#1E221F] text-[#FFFDF9] px-4 py-3 rounded-xl shadow-md flex items-center justify-between gap-4 text-xs"
-          role="status"
-          aria-live="polite"
-        >
-          <span>{toast.message}</span>
-          {toast.undoAction && (
-            <button
-              type="button"
-              onClick={async () => {
-                const fn = toast.undoAction;
-                setToast(null);
-                if (fn) await fn();
-              }}
-              className="font-semibold text-[#E5EFE9] hover:underline whitespace-nowrap"
-            >
-              Undo
-            </button>
-          )}
-        </div>
-      )}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            key={toast.message}
+            initial={{ opacity: 0, y: 16, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.96 }}
+            transition={ARANYA_SPRING}
+            className="fixed bottom-5 right-5 z-50 max-w-sm bg-[#1E221F] text-[#FFFDF9] px-4 py-3 rounded-xl shadow-lg flex items-center justify-between gap-4 text-xs"
+            role="status"
+            aria-live="polite"
+          >
+            <span>{toast.message}</span>
+            {toast.undoAction && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const fn = toast.undoAction;
+                  setToast(null);
+                  if (fn) await fn();
+                }}
+                className="font-semibold text-[#E5EFE9] hover:underline whitespace-nowrap"
+              >
+                Undo
+              </button>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
+    </MotionConfig>
   );
 }

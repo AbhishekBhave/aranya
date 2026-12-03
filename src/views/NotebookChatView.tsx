@@ -1,21 +1,31 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import {
+  ArrowDown,
+  ArrowUpRight,
   BookOpen,
   Check,
+  CheckSquare,
+  CloudUpload,
+  Copy,
+  Download,
   FilePlus2,
+  HardDrive,
   Layers,
   Loader2,
   MessageSquare,
   Plus,
   Send,
   Sparkles,
+  Square,
   Trash2,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import type {
   AiChatThread,
   ChatMessage,
   CourseItem,
+  DriveFileItem,
   ExternalTriageItem,
   GoalItem,
   LifeLesson,
@@ -28,10 +38,13 @@ import type {
 } from '../types/aranya';
 import { makeSafeId } from '../lib/firestore';
 import {
+  exportDriveDocContent,
   generateNotebookStudioArtifact,
   streamGeminiChat,
   streamNotebookQuery,
+  syncNotebookDocToDrive,
 } from '../lib/api';
+import { ARANYA_EASE, ARANYA_SPRING } from '../components/MotionPrimitives';
 
 interface NotebookChatViewProps {
   showDevanagari: boolean;
@@ -44,6 +57,8 @@ interface NotebookChatViewProps {
   tasks: TaskItem[];
   sankalpaIds: string[];
   externalTriage: ExternalTriageItem[];
+  driveFiles: DriveFileItem[];
+  googleConnected: boolean;
   selectedNotebookId: string | null;
   onSelectNotebookId: (id: string | null) => void;
   onCreateNotebook: (title: string) => Promise<string>;
@@ -52,6 +67,7 @@ interface NotebookChatViewProps {
   onUpdateNotebookArtifacts: (notebookId: string, artifacts: NotebookArtifact[]) => Promise<void>;
   onDeleteNotebook: (notebookId: string) => Promise<void>;
   onSaveArtifactAsNote: (title: string, content: string, collection: NoteCollection) => Promise<void>;
+  onCreateTaskFromChat?: (title: string) => Promise<void>;
   onCreateChat: (title?: string) => Promise<string>;
   onUpdateChatMessages: (chatId: string, messages: ChatMessage[], title?: string) => Promise<void>;
   onToggleChatContext: (chatId: string, include: boolean) => Promise<void>;
@@ -70,6 +86,8 @@ export function NotebookChatView({
   tasks,
   sankalpaIds,
   externalTriage,
+  driveFiles,
+  googleConnected,
   selectedNotebookId,
   onSelectNotebookId,
   onCreateNotebook,
@@ -78,6 +96,7 @@ export function NotebookChatView({
   onUpdateNotebookArtifacts,
   onDeleteNotebook,
   onSaveArtifactAsNote,
+  onCreateTaskFromChat,
   onCreateChat,
   onUpdateChatMessages,
   onToggleChatContext,
@@ -96,12 +115,21 @@ export function NotebookChatView({
   const [nbBusy, setNbBusy] = useState(false);
   const [studioGenerating, setStudioGenerating] = useState<string | null>(null);
   const [flippedCardMap, setFlippedCardMap] = useState<Record<string, boolean>>({});
+  const [syncingDriveNb, setSyncingDriveNb] = useState(false);
+  const [syncedDriveUrl, setSyncedDriveUrl] = useState<string | null>(null);
+  const [importingDriveSrcId, setImportingDriveSrcId] = useState<string | null>(null);
+  const nbAbortRef = useRef<AbortController | null>(null);
 
   // --- Chat State ---
   const [selectedChatId, setSelectedChatId] = useState<string | null>(aiChats[0]?.id || null);
   const [chatInput, setChatInput] = useState('');
   const [chatStreamingText, setChatStreamingText] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const activeNotebook = useMemo(
     () => notebooks.find((n) => n.id === selectedNotebookId) || notebooks[0] || null,
@@ -249,6 +277,92 @@ export function NotebookChatView({
     setShowAddSource(false);
   };
 
+  // Auto-scroll chat to bottom when messages or streaming text update
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 140) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [activeChat?.messages.length, chatStreamingText]);
+
+  // Auto-resize interactive chat bar textarea
+  useEffect(() => {
+    const ta = chatTextareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(160, Math.max(44, ta.scrollHeight))}px`;
+  }, [chatInput]);
+
+  const handleImportDriveSource = async (file: DriveFileItem) => {
+    if (!activeNotebook) return;
+    if (activeNotebook.sources.some((s) => s.refId === file.id)) return;
+    setImportingDriveSrcId(file.id);
+    try {
+      const exported = await exportDriveDocContent(file.id);
+      const next: NotebookSource[] = [
+        ...activeNotebook.sources,
+        {
+          id: makeSafeId('src'),
+          kind: 'custom',
+          refId: file.id,
+          title: exported.title || file.name,
+          content: exported.content || '(Empty Drive doc)',
+          enabled: true,
+        },
+      ];
+      await onUpdateNotebookSources(activeNotebook.id, next);
+      onNotify(`Imported "${exported.title}" from Drive`, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Drive import failed', 'error');
+    } finally {
+      setImportingDriveSrcId(null);
+    }
+  };
+
+  const handleSyncNotebookToDrive = async () => {
+    if (!activeNotebook) return;
+    const enabled = activeNotebook.sources.filter((s) => s.enabled);
+    if (enabled.length === 0) {
+      onNotify('Enable at least one source to sync to Google Drive / NotebookLM.', 'error');
+      return;
+    }
+    setSyncingDriveNb(true);
+    try {
+      const compiled = [
+        `# ${activeNotebook.title}`,
+        `Synced from Aranya Research Notebook (${new Date().toISOString().slice(0, 10)})`,
+        '',
+        ...enabled.map((s) => `## ${s.title} (${s.kind})\n\n${s.content}`),
+      ].join('\n\n');
+      const result = await syncNotebookDocToDrive({
+        title: `Aranya · ${activeNotebook.title}`,
+        content: compiled,
+      });
+      setSyncedDriveUrl(result.file.webViewLink || 'https://notebooklm.google.com');
+      onNotify(
+        result.updated
+          ? 'Updated Google Doc in "Aranya Notebooks" Drive folder'
+          : 'Created Google Doc in "Aranya Notebooks" Drive folder',
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not sync to Google Drive', 'error');
+    } finally {
+      setSyncingDriveNb(false);
+    }
+  };
+
+  const handleCopyMessage = async (msgId: string, content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedMsgId(msgId);
+      window.setTimeout(() => setCopiedMsgId((prev) => (prev === msgId ? null : prev)), 1800);
+    } catch {
+      onNotify('Could not copy to clipboard', 'error');
+    }
+  };
   const handleAskNotebook = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeNotebook || !nbQuestion.trim() || nbBusy) return;
@@ -268,6 +382,8 @@ export function NotebookChatView({
     setNbQuestion('');
     setNbBusy(true);
     setNbStreamingText('');
+    const controller = new AbortController();
+    nbAbortRef.current = controller;
 
     try {
       await onUpdateNotebookMessages(activeNotebook.id, nextWithUser);
@@ -282,7 +398,8 @@ export function NotebookChatView({
           history: activeNotebook.messages.map((m) => ({ role: m.role, content: m.content })),
           question: userMsg.content,
         },
-        (acc) => setNbStreamingText(acc)
+        (acc) => setNbStreamingText(acc),
+        controller.signal
       );
 
       const assistantMsg: ChatMessage = {
@@ -293,8 +410,11 @@ export function NotebookChatView({
       };
       await onUpdateNotebookMessages(activeNotebook.id, [...nextWithUser, assistantMsg]);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Notebook query failed', 'error');
+      if ((err as Error)?.name !== 'AbortError') {
+        onNotify(err instanceof Error ? err.message : 'Notebook query failed', 'error');
+      }
     } finally {
+      nbAbortRef.current = null;
       setNbStreamingText('');
       setNbBusy(false);
     }
@@ -372,6 +492,8 @@ export function NotebookChatView({
     setChatInput('');
     setChatBusy(true);
     setChatStreamingText('');
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
 
     try {
       await onUpdateChatMessages(chat.id, nextWithUser, nextTitle);
@@ -383,7 +505,8 @@ export function NotebookChatView({
             ? workspaceContextSnapshot
             : undefined,
         },
-        (acc) => setChatStreamingText(acc)
+        (acc) => setChatStreamingText(acc),
+        controller.signal
       );
 
       const assistantMsg: ChatMessage = {
@@ -394,8 +517,11 @@ export function NotebookChatView({
       };
       await onUpdateChatMessages(chat.id, [...nextWithUser, assistantMsg], nextTitle);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Gemini chat failed', 'error');
+      if ((err as Error)?.name !== 'AbortError') {
+        onNotify(err instanceof Error ? err.message : 'Gemini chat failed', 'error');
+      }
     } finally {
+      chatAbortRef.current = null;
       setChatStreamingText('');
       setChatBusy(false);
     }
@@ -424,26 +550,36 @@ export function NotebookChatView({
           <button
             type="button"
             onClick={() => setStudioMode('notebook')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              studioMode === 'notebook'
-                ? 'bg-[#FFFDF9] text-[#1E221F] shadow-xs'
-                : 'text-[#5E635C] hover:text-[#1E221F]'
+            className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              studioMode === 'notebook' ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5" />
-            Research Notebooks
+            {studioMode === 'notebook' && (
+              <motion.span
+                layoutId="studio-mode-pill"
+                transition={ARANYA_SPRING}
+                className="absolute inset-0 bg-[#FFFDF9] rounded-md shadow-xs"
+              />
+            )}
+            <BookOpen className="w-3.5 h-3.5 relative z-10" />
+            <span className="relative z-10">Research Notebooks</span>
           </button>
           <button
             type="button"
             onClick={() => setStudioMode('chat')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              studioMode === 'chat'
-                ? 'bg-[#FFFDF9] text-[#1E221F] shadow-xs'
-                : 'text-[#5E635C] hover:text-[#1E221F]'
+            className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              studioMode === 'chat' ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
             }`}
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            Workspace Chat
+            {studioMode === 'chat' && (
+              <motion.span
+                layoutId="studio-mode-pill"
+                transition={ARANYA_SPRING}
+                className="absolute inset-0 bg-[#FFFDF9] rounded-md shadow-xs"
+              />
+            )}
+            <MessageSquare className="w-3.5 h-3.5 relative z-10" />
+            <span className="relative z-10">Workspace Chat</span>
           </button>
         </div>
       </div>
@@ -583,6 +719,33 @@ export function NotebookChatView({
                       </div>
                     )}
 
+                    {googleConnected && driveFiles.length > 0 && (
+                      <div className="space-y-1 pt-1 border-t border-[#E2DBD0]">
+                        <p className="text-[11px] font-medium text-[#5E635C] flex items-center gap-1">
+                          <HardDrive className="w-3 h-3" />
+                          From Google Drive
+                        </p>
+                        <div className="max-h-24 overflow-y-auto space-y-1">
+                          {driveFiles.slice(0, 8).map((df) => (
+                            <button
+                              key={df.id}
+                              type="button"
+                              disabled={importingDriveSrcId === df.id}
+                              onClick={() => void handleImportDriveSource(df)}
+                              className="w-full text-left text-xs text-[#1E221F] hover:text-[#2D4A3E] truncate py-0.5 flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              {importingDriveSrcId === df.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              ) : (
+                                <Download className="w-3 h-3 shrink-0 text-[#A84B2F]" />
+                              )}
+                              <span className="truncate">{df.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <form onSubmit={handleAddCustomSource} className="space-y-2 pt-2 border-t border-[#E2DBD0]">
                       <p className="text-[11px] font-medium text-[#5E635C]">Paste Reading / Excerpt</p>
                       <input
@@ -668,17 +831,49 @@ export function NotebookChatView({
               </div>
             ) : (
               <>
-                <div className="pb-4 border-b border-[#EFEAE0]">
-                  <h2 className="font-editorial text-xl font-medium text-[#1E221F]">
-                    {activeNotebook.title}
-                  </h2>
-                  <p className="text-xs text-[#5E635C]">
-                    Answers are grounded strictly in your{' '}
-                    <span className="tabular-nums-mono">
-                      {activeNotebook.sources.filter((s) => s.enabled).length}
-                    </span>{' '}
-                    enabled sources
-                  </p>
+                <div className="pb-4 border-b border-[#EFEAE0] flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-editorial text-xl font-medium text-[#1E221F]">
+                      {activeNotebook.title}
+                    </h2>
+                    <p className="text-xs text-[#5E635C]">
+                      Answers are grounded strictly in your{' '}
+                      <span className="tabular-nums-mono">
+                        {activeNotebook.sources.filter((s) => s.enabled).length}
+                      </span>{' '}
+                      enabled sources
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {googleConnected && (
+                      <button
+                        type="button"
+                        disabled={syncingDriveNb}
+                        onClick={() => void handleSyncNotebookToDrive()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#2D4A3E] bg-[#E5EFE9] hover:bg-[#D5E6DC] rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap"
+                        title="Sync compiled sources as a Google Doc in 'Aranya Notebooks' for Gemini Notebook / NotebookLM"
+                      >
+                        {syncingDriveNb ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <CloudUpload className="w-3.5 h-3.5" />
+                        )}
+                        Sync to Drive
+                      </button>
+                    )}
+                    {syncedDriveUrl && (
+                      <a
+                        href={syncedDriveUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#A84B2F] hover:underline whitespace-nowrap"
+                      >
+                        Open Doc
+                        <ArrowUpRight className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex-1 overflow-y-auto py-5 space-y-5 max-h-[460px]">
@@ -727,16 +922,28 @@ export function NotebookChatView({
                     onChange={(e) => setNbQuestion(e.target.value)}
                     placeholder="Ask across your selected sources..."
                     disabled={nbBusy}
-                    className="flex-1 px-3.5 py-2.5 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
+                    className="flex-1 px-3.5 py-2.5 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl focus:outline-none focus:border-[#2D4A3E] focus:ring-2 focus:ring-[#2D4A3E]/15 transition-all"
                   />
-                  <button
-                    type="submit"
-                    disabled={nbBusy || !nbQuestion.trim()}
-                    className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-lg disabled:opacity-50 whitespace-nowrap"
-                  >
-                    {nbBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                    Ask
-                  </button>
+                  {nbBusy ? (
+                    <button
+                      type="button"
+                      onClick={() => nbAbortRef.current?.abort()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl whitespace-nowrap"
+                    >
+                      <Square className="w-3 h-3 fill-current" />
+                      Stop
+                    </button>
+                  ) : (
+                    <motion.button
+                      whileTap={{ scale: 0.97 }}
+                      type="submit"
+                      disabled={!nbQuestion.trim()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      Ask
+                    </motion.button>
+                  )}
                 </form>
               </>
             )}
@@ -904,54 +1111,145 @@ export function NotebookChatView({
           </aside>
 
           {/* Main Chat Thread */}
-          <section className="lg:col-span-9 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 flex flex-col min-h-[600px]">
+          <section className="lg:col-span-9 bg-[#FFFDF9] border border-[#E2DBD0] rounded-2xl p-6 flex flex-col min-h-[620px] relative shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#EFEAE0]">
-              <div>
-                <h2 className="font-editorial text-xl font-medium">
-                  {activeChat?.title || 'Aranya Companion Chat'}
-                </h2>
-                <p className="text-xs text-[#5E635C]">Powered by Gemini · Persisted to cloud sync</p>
+              <div className="flex items-center gap-3">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#2D4A3E] ring-4 ring-[#E5EFE9]" />
+                <div>
+                  <h2 className="font-editorial text-xl font-medium">
+                    {activeChat?.title || 'Aranya Companion Chat'}
+                  </h2>
+                  <p className="text-xs text-[#5E635C]">Powered by Gemini · Persisted to cloud sync</p>
+                </div>
               </div>
 
               {activeChat && (
-                <label className="inline-flex items-center gap-2 text-xs text-[#1E221F] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={activeChat.includeWorkspaceContext}
-                    onChange={(e) => void onToggleChatContext(activeChat.id, e.target.checked)}
-                    className="rounded accent-[#2D4A3E]"
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onToggleChatContext(activeChat.id, !activeChat.includeWorkspaceContext)
+                  }
+                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                    activeChat.includeWorkspaceContext
+                      ? 'bg-[#E5EFE9] border-[#2D4A3E]/30 text-[#2D4A3E]'
+                      : 'bg-[#F7F4EC] border-[#E2DBD0] text-[#5E635C]'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      activeChat.includeWorkspaceContext ? 'bg-[#2D4A3E]' : 'bg-[#C5BDB0]'
+                    }`}
                   />
-                  <span>Include live Sankalpas, Goals & Deadlines context</span>
-                </label>
+                  <span>
+                    {activeChat.includeWorkspaceContext
+                      ? `Live Context (${tasks.filter((t) => t.status === 'todo').length} tasks · ${goals.filter((g) => g.status === 'active').length} goals)`
+                      : 'Workspace Context Off'}
+                  </span>
+                </button>
               )}
             </div>
 
-            <div className="flex-1 overflow-y-auto py-5 space-y-5 max-h-[450px]">
-              {(activeChat?.messages || []).map((m) => (
-                <div
-                  key={m.id}
-                  className={`text-sm ${
-                    m.role === 'user'
-                      ? 'bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl p-4 ml-12'
-                      : 'aranya-prose max-w-[70ch]'
-                  }`}
-                >
-                  <p className="text-[11px] font-medium text-[#5E635C] mb-1">
-                    {m.role === 'user' ? 'You' : 'Aranya · Gemini'}
-                  </p>
-                  {m.role === 'user' ? (
-                    <p className="text-[#1E221F] whitespace-pre-wrap">{m.content}</p>
-                  ) : (
-                    <Markdown>{m.content}</Markdown>
-                  )}
-                </div>
-              ))}
+            <div
+              ref={chatScrollRef}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+                setShowScrollBottom(dist > 140);
+              }}
+              className="flex-1 overflow-y-auto py-5 space-y-5 max-h-[460px] pr-1 scroll-smooth"
+            >
+              <AnimatePresence initial={false}>
+                {(activeChat?.messages || []).map((m) => (
+                  <motion.div
+                    key={m.id}
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.22, ease: ARANYA_EASE }}
+                    className={`group text-sm ${
+                      m.role === 'user'
+                        ? 'bg-[#F7F4EC] border border-[#E2DBD0] rounded-2xl rounded-tr-sm p-4 ml-10 sm:ml-16 shadow-2xs'
+                        : 'aranya-prose max-w-[72ch] bg-[#FFFDF9] border border-[#EFEAE0] rounded-2xl rounded-tl-sm p-4 shadow-2xs'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <p className="text-[11px] font-medium text-[#5E635C]">
+                        {m.role === 'user' ? 'You' : 'Aranya · Gemini'}
+                      </p>
+                      {m.role === 'assistant' && (
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyMessage(m.id, m.content)}
+                            title="Copy response"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#1E221F] hover:bg-[#EFEAE0] rounded-md transition-colors"
+                          >
+                            {copiedMsgId === m.id ? (
+                              <Check className="w-3 h-3 text-[#2D4A3E]" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            {copiedMsgId === m.id ? 'Copied' : 'Copy'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onSaveArtifactAsNote(
+                                activeChat?.title || 'Chat Synthesis',
+                                m.content,
+                                'Essays & Drafts'
+                              )
+                            }
+                            title="Save as Note"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#2D4A3E] hover:bg-[#E5EFE9] rounded-md transition-colors"
+                          >
+                            <FilePlus2 className="w-3 h-3" />
+                            Save Note
+                          </button>
+                          {onCreateTaskFromChat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const firstLine = m.content
+                                  .split('\n')
+                                  .map((l) => l.replace(/^[-*#\s\d.]+/, '').trim())
+                                  .find((l) => l.length > 4);
+                                void onCreateTaskFromChat(
+                                  (firstLine || 'Follow up on Gemini insight').slice(0, 140)
+                                );
+                              }}
+                              title="Create Task from response"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#A84B2F] hover:bg-[#F6E9E4] rounded-md transition-colors"
+                            >
+                              <CheckSquare className="w-3 h-3" />
+                              Task
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {m.role === 'user' ? (
+                      <p className="text-[#1E221F] whitespace-pre-wrap">{m.content}</p>
+                    ) : (
+                      <Markdown>{m.content}</Markdown>
+                    )}
+                  </motion.div>
+                ))}
+              </AnimatePresence>
 
               {chatStreamingText && (
-                <div className="aranya-prose text-sm max-w-[70ch]">
-                  <p className="text-[11px] font-medium text-[#2D4A3E] mb-1">Aranya · Gemini</p>
+                <motion.div
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="aranya-prose text-sm max-w-[72ch] bg-[#FFFDF9] border border-[#2D4A3E]/25 rounded-2xl rounded-tl-sm p-4"
+                >
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <span className="w-2 h-2 rounded-full bg-[#2D4A3E] animate-bindu-breathe" />
+                    <p className="text-[11px] font-medium text-[#2D4A3E]">
+                      Aranya · Synthesizing...
+                    </p>
+                  </div>
                   <Markdown>{chatStreamingText}</Markdown>
-                </div>
+                </motion.div>
               )}
 
               {(activeChat?.messages.length ?? 0) === 0 && !chatStreamingText && (
@@ -966,44 +1264,122 @@ export function NotebookChatView({
                       'Help me apply Neti Neti to trim my backlog down to the 3 highest-leverage actions.',
                       'Outline a concise weekly synthesis from my current courses and goals.',
                     ].map((starter) => (
-                      <button
+                      <motion.button
                         key={starter}
+                        whileHover={{ y: -2 }}
+                        whileTap={{ scale: 0.99 }}
                         type="button"
                         onClick={() => void handleSendChat(starter)}
-                        className="text-left p-3.5 text-xs text-[#1E221F] bg-[#F7F4EC] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-lg transition-colors"
+                        className="text-left p-3.5 text-xs text-[#1E221F] bg-[#F7F4EC] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-xl transition-colors"
                       >
                         {starter}
-                      </button>
+                      </motion.button>
                     ))}
                   </div>
                 </div>
               )}
             </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleSendChat();
-              }}
-              className="pt-4 border-t border-[#EFEAE0] flex gap-2"
-            >
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Ask Aranya Companion..."
-                disabled={chatBusy}
-                className="flex-1 px-3.5 py-2.5 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
-              />
-              <button
-                type="submit"
-                disabled={chatBusy || !chatInput.trim()}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-lg disabled:opacity-50 whitespace-nowrap"
+            <AnimatePresence>
+              {showScrollBottom && (
+                <motion.button
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 8 }}
+                  type="button"
+                  onClick={() => {
+                    if (chatScrollRef.current) {
+                      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+                    }
+                  }}
+                  className="self-center mb-2 inline-flex items-center gap-1 px-3 py-1 text-[11px] font-medium bg-[#1E221F] text-[#FFFDF9] rounded-full shadow-md"
+                >
+                  <ArrowDown className="w-3 h-3" />
+                  Jump to latest
+                </motion.button>
+              )}
+            </AnimatePresence>
+
+            {/* Interactive Modern Chat Bar */}
+            <div className="pt-3 border-t border-[#EFEAE0] space-y-2.5">
+              {/* Quick-action chips */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  {
+                    label: '/plan-blocks',
+                    prompt: 'Design my Ekagrata focus blocks for today based on my open tasks and deadlines.',
+                  },
+                  {
+                    label: '/neti-neti',
+                    prompt: 'Apply Neti Neti: which 3 tasks matter most right now, and what should I defer?',
+                  },
+                  {
+                    label: '/study-sprint',
+                    prompt: 'Turn my active course modules into a 45-minute active-recall study sprint.',
+                  },
+                  {
+                    label: '/weekly-synthesis',
+                    prompt: 'Synthesize my progress across goals, tasks, and courses this week.',
+                  },
+                ].map((chip) => (
+                  <motion.button
+                    key={chip.label}
+                    whileTap={{ scale: 0.96 }}
+                    type="button"
+                    disabled={chatBusy}
+                    onClick={() => void handleSendChat(chip.prompt)}
+                    className="px-2.5 py-1 text-[11px] font-mono text-[#5E635C] hover:text-[#2D4A3E] bg-[#F7F4EC] hover:bg-[#E5EFE9] border border-[#E2DBD0] hover:border-[#2D4A3E]/40 rounded-full transition-colors disabled:opacity-50"
+                  >
+                    {chip.label}
+                  </motion.button>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSendChat();
+                }}
+                className="flex items-end gap-2 bg-[#F7F4EC] border border-[#E2DBD0] focus-within:border-[#2D4A3E] focus-within:ring-2 focus-within:ring-[#2D4A3E]/15 rounded-2xl p-2 transition-all"
               >
-                {chatBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                Send
-              </button>
-            </form>
+                <textarea
+                  ref={chatTextareaRef}
+                  rows={1}
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSendChat();
+                    }
+                  }}
+                  placeholder="Ask Aranya Companion... (Enter to send, Shift+Enter for newline)"
+                  disabled={chatBusy}
+                  className="flex-1 px-2.5 py-2 text-sm bg-transparent resize-none focus:outline-none max-h-40 leading-relaxed"
+                />
+                {chatBusy ? (
+                  <motion.button
+                    whileTap={{ scale: 0.95 }}
+                    type="button"
+                    onClick={() => chatAbortRef.current?.abort()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl whitespace-nowrap shrink-0"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    Stop
+                  </motion.button>
+                ) : (
+                  <motion.button
+                    whileTap={{ scale: 0.95 }}
+                    type="submit"
+                    disabled={!chatInput.trim()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl disabled:opacity-45 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    Send
+                  </motion.button>
+                )}
+              </form>
+            </div>
           </section>
         </div>
       )}

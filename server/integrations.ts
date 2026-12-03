@@ -1459,5 +1459,214 @@ export function createIntegrationsRouter() {
     }
   );
 
+  // --- Google Drive Live Sync Bridge for Gemini Notebook / Notes ---
+  router.post(
+    '/api/google/drive/sync-notebook-doc',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
+        res.status(401).json({ error: 'Reconnect Google Workspace to sync with Drive / Gemini Notebook.' });
+        return;
+      }
+
+      const { title, content } = req.body as { title?: string; content?: string };
+      if (!title || !content) {
+        res.status(400).json({ error: 'title and content are required.' });
+        return;
+      }
+
+      try {
+        // 1. Find or create "Aranya Notebooks" folder
+        const folderQuery = encodeURIComponent(
+          "name = 'Aranya Notebooks' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        );
+        const searchResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${folderQuery}&fields=files(id,name)`,
+          { headers: { Authorization: `Bearer ${googleToken}` } }
+        );
+        if (!searchResp.ok) {
+          const text = await searchResp.text();
+          res.status(searchResp.status).json({ error: `Drive folder lookup failed: ${text}` });
+          return;
+        }
+        const searchJson = (await searchResp.json()) as { files?: { id: string; name: string }[] };
+        let folderId = searchJson.files?.[0]?.id;
+
+        if (!folderId) {
+          const createFolderResp = await fetch('https://www.googleapis.com/drive/v3/files', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${googleToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              name: 'Aranya Notebooks',
+              mimeType: 'application/vnd.google-apps.folder',
+            }),
+          });
+          if (!createFolderResp.ok) {
+            const text = await createFolderResp.text();
+            res.status(createFolderResp.status).json({ error: `Drive folder creation failed: ${text}` });
+            return;
+          }
+          const createdFolder = (await createFolderResp.json()) as { id: string };
+          folderId = createdFolder.id;
+        }
+
+        // 2. Check if a doc with the same title already exists in the folder
+        const escapedTitle = title.replace(/'/g, "\\'").slice(0, 140);
+        const docQuery = encodeURIComponent(
+          `name = '${escapedTitle}' and '${folderId}' in parents and trashed = false`
+        );
+        const docSearchResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${docQuery}&fields=files(id,name,webViewLink)`,
+          { headers: { Authorization: `Bearer ${googleToken}` } }
+        );
+        const docSearchJson = docSearchResp.ok
+          ? ((await docSearchResp.json()) as {
+              files?: { id: string; name: string; webViewLink?: string }[];
+            })
+          : { files: [] };
+        const existingDoc = docSearchJson.files?.[0];
+
+        if (existingDoc) {
+          const updateResp = await fetch(
+            `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+              existingDoc.id
+            )}?uploadType=media&fields=id,name,webViewLink`,
+            {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${googleToken}`,
+                'Content-Type': 'text/plain; charset=UTF-8',
+              },
+              body: content,
+            }
+          );
+          if (!updateResp.ok) {
+            const text = await updateResp.text();
+            res.status(updateResp.status).json({ error: `Drive doc update failed: ${text}` });
+            return;
+          }
+          const updated = (await updateResp.json()) as {
+            id: string;
+            name: string;
+            webViewLink?: string;
+          };
+          res.json({ synced: true, updated: true, file: updated });
+          return;
+        }
+
+        // 3. Create new Google Doc via multipart upload
+        const boundary = `aranya_boundary_${Date.now()}`;
+        const metadata = JSON.stringify({
+          name: title.slice(0, 140),
+          mimeType: 'application/vnd.google-apps.document',
+          parents: [folderId],
+        });
+        const multipartBody =
+          `--${boundary}\r\n` +
+          `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+          `${metadata}\r\n` +
+          `--${boundary}\r\n` +
+          `Content-Type: text/plain; charset=UTF-8\r\n\r\n` +
+          `${content}\r\n` +
+          `--${boundary}--`;
+
+        const uploadResp = await fetch(
+          'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${googleToken}`,
+              'Content-Type': `multipart/related; boundary=${boundary}`,
+            },
+            body: multipartBody,
+          }
+        );
+        if (!uploadResp.ok) {
+          const text = await uploadResp.text();
+          res.status(uploadResp.status).json({ error: `Drive doc upload failed: ${text}` });
+          return;
+        }
+        const created = (await uploadResp.json()) as {
+          id: string;
+          name: string;
+          webViewLink?: string;
+        };
+        res.json({ synced: true, updated: false, file: created });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Drive sync failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
+  router.get(
+    '/api/google/drive/export-doc/:fileId',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
+        res.status(401).json({ error: 'Reconnect Google Workspace to import from Drive.' });
+        return;
+      }
+
+      const { fileId } = req.params;
+      if (!fileId) {
+        res.status(400).json({ error: 'fileId is required.' });
+        return;
+      }
+
+      try {
+        const metaResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType`,
+          { headers: { Authorization: `Bearer ${googleToken}` } }
+        );
+        if (!metaResp.ok) {
+          const text = await metaResp.text();
+          res.status(metaResp.status).json({ error: `Drive file lookup failed: ${text}` });
+          return;
+        }
+        const meta = (await metaResp.json()) as { id: string; name: string; mimeType: string };
+
+        let content = '';
+        if (meta.mimeType === 'application/vnd.google-apps.document') {
+          const exportResp = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=text/plain`,
+            { headers: { Authorization: `Bearer ${googleToken}` } }
+          );
+          if (!exportResp.ok) {
+            const text = await exportResp.text();
+            res.status(exportResp.status).json({ error: `Drive doc export failed: ${text}` });
+            return;
+          }
+          content = await exportResp.text();
+        } else {
+          const dlResp = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+            { headers: { Authorization: `Bearer ${googleToken}` } }
+          );
+          if (!dlResp.ok) {
+            const text = await dlResp.text();
+            res.status(dlResp.status).json({ error: `Drive file download failed: ${text}` });
+            return;
+          }
+          content = await dlResp.text();
+        }
+
+        res.json({
+          id: meta.id,
+          title: meta.name.replace(/\.[^/.]+$/, ''),
+          content: content.slice(0, 48000),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Drive import failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
   return router;
 }
