@@ -10,6 +10,29 @@ export const ARANYA_SPRING: Transition = {
   mass: 0.85,
 };
 
+export const ARANYA_CANOPY_SPRING: Transition = {
+  type: 'spring',
+  stiffness: 105,
+  damping: 22,
+  mass: 1.08,
+};
+
+export const ARANYA_FLIP_SPRING: Transition = {
+  type: 'spring',
+  stiffness: 300,
+  damping: 28,
+  bounce: 0,
+};
+
+export const ARANYA_GENTLE_SPRING: Transition = {
+  type: 'spring',
+  stiffness: 240,
+  damping: 28,
+  bounce: 0,
+};
+
+export const TACTILE_TAP = { scale: 0.96 } as const;
+
 export function PageTransition({
   children,
   className = '',

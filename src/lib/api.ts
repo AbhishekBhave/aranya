@@ -416,6 +416,17 @@ async function parseJsonSafe<T>(res: Response, fallbackError: string): Promise<T
   return data;
 }
 
+export async function formatNoteEquations(content: string): Promise<{ content: string }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/notes/format-equations', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ content }),
+    credentials: 'include',
+  });
+  return parseJsonSafe<{ content: string }>(res, 'Could not format equations in note');
+}
+
 export async function searchDriveFiles(query: string): Promise<DriveFileItem[]> {
   const headers = await buildAuthHeaders();
   const params = new URLSearchParams();

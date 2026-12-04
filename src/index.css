@@ -113,8 +113,59 @@
   animation: bindu-breathe 6s ease-in-out infinite;
 }
 
+@keyframes sutra-flow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes sutra-flow-reverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 28;
+  }
+}
+
+.animate-sutra-flow {
+  animation: sutra-flow 2.4s linear infinite;
+}
+
+.animate-sutra-flow-fast {
+  animation: sutra-flow 1.05s linear infinite;
+}
+
+.animate-sutra-flow-reverse {
+  animation: sutra-flow-reverse 2.6s linear infinite;
+}
+
+/* Tactile 3D Parchment Card Flip Utilities */
+.perspective-1000 {
+  perspective: 1000px;
+}
+
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+
+.backface-hidden {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-bindu-breathe {
+  .animate-bindu-breathe,
+  .animate-sutra-flow,
+  .animate-sutra-flow-fast,
+  .animate-sutra-flow-reverse {
     animation: none;
   }
 }

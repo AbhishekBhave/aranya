@@ -10,8 +10,18 @@ const MAX_SPARSE_PAGE_RATIO = 0.5;
 const VISUAL_PAGE_IMAGE_COVERAGE = 0.35;
 const VISUAL_PAGE_MAX_VISIBLE_TEXT = 120;
 const MAX_VISUAL_PAGE_RATIO = 0.3;
+const MIN_MATH_ALPHANUMERIC_FOR_OCR = 2;
+const MIN_MATH_SYMBOLS_FOR_OCR = 3;
 const INLINE_PDF_MAX_BYTES = 20 * 1024 * 1024;
 const FILES_API_PDF_MAX_BYTES = 50 * 1024 * 1024;
+
+// Detects Private Use Area / replacement glyphs emitted when PDF math/symbol fonts fail to decode
+const GARBLED_GLYPH_REGEX = /[\uE000-\uF8FF\uFFFD]/g;
+// Detects Mathematical Alphanumeric Symbols (e.g. 𝑥, 𝑦, 𝑓, 𝜆) extracted from PDF equations
+const MATH_ALPHANUMERIC_REGEX = /[\u{1D400}-\u{1D7FF}]/gu;
+// Detects symbolic math operators, set/logic symbols, and Greek letters that unpdf flattens without layout
+const MATH_OPERATOR_OR_GREEK_REGEX =
+  /[∀∃∈∉⊂⊆∪∩∑∏∫∮∂∇√∞≈≠≤≥±×÷⇒⇔↦⟨⟩⊗⊕⊥∥∠αβγδεζηθικλμνξπρστυφχψωΓΔΘΛΞΠΣΦΨΩ]/g;
 
 export interface PdfPageInspection {
   textLength: number;
@@ -41,8 +51,13 @@ export interface PdfNoteExtractionResult {
 
 const PDF_OCR_PROMPT =
   'Extract and convert the full contents of this PDF into clean, well-structured Markdown study notes. ' +
-  'Transcribe all printed slide text, handwritten annotations, definitions, proofs, code/pseudocode, and mathematical formulas (using LaTeX $...$ or $$...$$), ' +
-  'and briefly describe important diagrams or charts in place. ' +
+  'Transcribe all printed slide text, handwritten annotations, definitions, proofs, code/pseudocode, and mathematical equations. ' +
+  'CRITICAL EQUATION FORMATTING RULES:\n' +
+  '- Convert EVERY mathematical equation, formula, variable, fraction, integral, sum, matrix, Greek letter, logic/set expression, and chemical formula into standard ASCII LaTeX.\n' +
+  '- Use $...$ (with no spaces right inside the dollar signs) for inline math, and put display/multi-line equations on their own blank-line-separated $$...$$ blocks.\n' +
+  '- NEVER leave raw Unicode math italics (such as 𝑥, 𝑦, 𝑓), symbol-font characters, or broken stacked fractions outside LaTeX—always write them in LaTeX (e.g. $x$, $\\frac{a}{b}$, $\\sum_{i=1}^n$).\n' +
+  '- NEVER wrap equations in backticks (`...`) or ```latex code blocks.\n' +
+  'Briefly describe important diagrams or charts in place. ' +
   'Do not output only page headers or page labels—capture the full substance of every page accurately without adding meta-commentary.';
 
 function normalizeMergedPages(pagesText: string[]): string {
@@ -127,6 +142,38 @@ export function assessPdfTextExtraction(
     return {
       useFastText: false,
       reason: `high visual/image coverage with low visible text (${Math.round(visualPageRatio * 100)}% of pages)`,
+      mergedText,
+      pageCount,
+      totalNonWsChars,
+      avgNonWsPerPage,
+      sparsePageRatio,
+      visualPageRatio,
+    };
+  }
+
+  const garbledCount = mergedText.match(GARBLED_GLYPH_REGEX)?.length ?? 0;
+  if (garbledCount > 0) {
+    return {
+      useFastText: false,
+      reason: `detected ${garbledCount} undecoded PDF symbol/PUA glyph(s)`,
+      mergedText,
+      pageCount,
+      totalNonWsChars,
+      avgNonWsPerPage,
+      sparsePageRatio,
+      visualPageRatio,
+    };
+  }
+
+  const mathAlnumCount = mergedText.match(MATH_ALPHANUMERIC_REGEX)?.length ?? 0;
+  const mathOperatorCount = mergedText.match(MATH_OPERATOR_OR_GREEK_REGEX)?.length ?? 0;
+  if (
+    mathAlnumCount >= MIN_MATH_ALPHANUMERIC_FOR_OCR ||
+    mathOperatorCount >= MIN_MATH_SYMBOLS_FOR_OCR
+  ) {
+    return {
+      useFastText: false,
+      reason: `contains mathematical notation (${mathAlnumCount} math glyphs, ${mathOperatorCount} math/Greek symbols) requiring LaTeX transcription`,
       mergedText,
       pageCount,
       totalNonWsChars,

@@ -23,10 +23,25 @@ describe('normalizeMathDelimiters', () => {
   });
 
   it('leaves fenced code blocks and inline code untouched', () => {
-    const input = 'Use `\\(not_math\\)` or:\n```ts\nconst s = "\\[not_math\\]";\n```\nOutside: \\(a^2 + b^2 = c^2\\).';
+    const input = 'Use `\\(not_math\\)`? No, wait—non-math code `const x = 1;` and:\n```ts\nconst s = "\\[not_math\\]";\n```\nOutside: \\(a^2 + b^2 = c^2\\).';
     const out = normalizeMathDelimiters(input);
-    assert.ok(out.includes('`\\(not_math\\)`'));
+    assert.ok(out.includes('`const x = 1;`'));
     assert.ok(out.includes('const s = "\\[not_math\\]";'));
     assert.ok(out.includes('Outside: $a^2 + b^2 = c^2$.'));
+  });
+
+  it('unwraps backtick-wrapped math, latex code fences, multiline $$ blocks, and Unicode math alphanumerics', () => {
+    const input = [
+      'Inline backtick: `$E = mc^2$` and `\\(a + b\\)`.',
+      '```latex\n\\int_0^1 x^2 dx = \\frac{1}{3}\n```',
+      'Formula: $$\n\\sum_{i=1}^n x_i\n$$',
+      'Unicode math: $𝑓(𝑥) = 𝑦^2$',
+    ].join('\n\n');
+
+    const out = normalizeMathDelimiters(input);
+    assert.ok(out.includes('Inline backtick: $E = mc^2$ and $a + b$.'));
+    assert.ok(out.includes('$$\n\\int_0^1 x^2 dx = \\frac{1}{3}\n$$'));
+    assert.ok(out.includes('Formula: \n\n$$\n\\sum_{i=1}^n x_i\n$$'));
+    assert.ok(out.includes('$f(x) = y^2$'));
   });
 });

@@ -61,6 +61,24 @@ describe('assessPdfTextExtraction', () => {
     assert.equal(result.useFastText, true);
     assert.ok(result.mergedText.includes('Asymptotic Analysis'));
   });
+
+  it('routes born-digital PDFs containing math symbols or PUA glyphs to Gemini OCR', () => {
+    const mathPages = [
+      'Lecture 4: Gradient Descent. The update rule minimizes the loss over parameters 𝑥 and 𝑦 using ∑_{𝑖=1}^𝑛 ∇𝑓(𝑥_𝑖) ≤ 𝜀 across iterations.',
+      'By Cauchy-Schwarz, ∀ 𝑢, 𝑣 ∈ ℝ^𝑛 we have |⟨𝑢, 𝑣⟩| ≤ ‖𝑢‖‖𝑣‖ and convergence follows when step size λ < 2/L.',
+    ];
+    const puaPages = [
+      'Theorem 1: Let f(x) be continuous on [a, b]. Then \uF0D5 f(x) dx equals F(b) - F(a) across the interval of integration.',
+    ];
+
+    const mathResult = assessPdfTextExtraction(mathPages);
+    assert.equal(mathResult.useFastText, false);
+    assert.match(mathResult.reason, /mathematical notation/);
+
+    const puaResult = assessPdfTextExtraction(puaPages);
+    assert.equal(puaResult.useFastText, false);
+    assert.match(puaResult.reason, /undecoded PDF symbol/);
+  });
 });
 
 describe('extractPdfNoteContent', () => {

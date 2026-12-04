@@ -49,6 +49,100 @@ export function LotusDivider({ className = '' }: { className?: string }) {
   );
 }
 
+export function PeepalLeafGlyph({
+  size = 18,
+  filled = false,
+  className = '',
+}: {
+  size?: number;
+  filled?: boolean;
+  className?: string;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      <path
+        d="M12 2.2C10.9 5.3 6.2 7.6 5.2 12.6C4.4 16.6 7.4 19.6 12 19.8C16.6 19.6 19.6 16.6 18.8 12.6C17.8 7.6 13.1 5.3 12 2.2Z"
+        fill={filled ? 'currentColor' : 'none'}
+        fillOpacity={filled ? 0.18 : 0}
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M12 4.5V21.8M12 10.5L8.6 8.6M12 13.6L8 11.8M12 11.8L15.4 9.8M12 15L15.8 13.2"
+        stroke="currentColor"
+        strokeWidth="1.05"
+        strokeLinecap="round"
+        opacity="0.75"
+      />
+    </svg>
+  );
+}
+
+export function BodhiBudGlyph({
+  state = 'dormant',
+  size = 18,
+  className = '',
+}: {
+  state?: 'dormant' | 'bud' | 'bloom';
+  size?: number;
+  className?: string;
+}) {
+  if (state === 'bloom') {
+    return <PeepalLeafGlyph size={size} filled className={className} />;
+  }
+  if (state === 'bud') {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          d="M12 4C9.2 7.8 8 11.5 9.2 15.2C10 17.4 11 18.5 12 19C13 18.5 14 17.4 14.8 15.2C16 11.5 14.8 7.8 12 4Z"
+          fill="currentColor"
+          fillOpacity="0.2"
+          stroke="currentColor"
+          strokeWidth="1.4"
+        />
+        <circle cx="12" cy="12.5" r="2.1" fill="currentColor" />
+        <path d="M12 19V21.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      <circle
+        cx="12"
+        cy="12"
+        r="6.5"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeDasharray="2.5 2.5"
+        opacity="0.65"
+      />
+      <circle cx="12" cy="12" r="1.8" fill="currentColor" opacity="0.5" />
+    </svg>
+  );
+}
+
 export function GoogleLogoSvg() {
   return (
     <svg

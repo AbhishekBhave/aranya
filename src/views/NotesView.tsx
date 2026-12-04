@@ -11,6 +11,7 @@ import {
   Pencil,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -25,7 +26,13 @@ import {
   type NoteCollection,
   type NoteItem,
 } from '../types/aranya';
-import { exportDriveDocContent, extractNoteFromFile, listDriveFolderFiles, searchDriveFiles } from '../lib/api';
+import {
+  exportDriveDocContent,
+  extractNoteFromFile,
+  formatNoteEquations,
+  listDriveFolderFiles,
+  searchDriveFiles,
+} from '../lib/api';
 import { runWithConcurrency } from '../lib/concurrency';
 import type { CreateNoteInput } from '../lib/firestore';
 
@@ -92,6 +99,7 @@ export function NotesView({
   const [selectedDriveIds, setSelectedDriveIds] = useState<string[]>([]);
   const [batchImportingDrive, setBatchImportingDrive] = useState(false);
   const [driveImportProgress, setDriveImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [formattingMath, setFormattingMath] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Local editor draft state for instant typing + debounced Firestore sync
@@ -146,6 +154,27 @@ export function NotesView({
     });
     setSelectedId(id);
     setPreviewMode(false);
+  };
+
+  const handleFormatNoteEquations = async () => {
+    if (!activeNote || !draftContent.trim() || formattingMath) return;
+    setFormattingMath(true);
+    setUploadError(null);
+    setSaveState('saving');
+    try {
+      const result = await formatNoteEquations(draftContent);
+      setDraftContent(result.content);
+      await onUpdateNote(activeNote.id, {
+        title: draftTitle.trim() || 'Untitled Note',
+        content: result.content,
+      });
+      setPreviewMode(true);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Could not format equations in note.');
+    } finally {
+      setSaveState('saved');
+      setFormattingMath(false);
+    }
   };
 
   const handleUploadFiles = async (fileList: FileList | null) => {
@@ -630,6 +659,20 @@ export function NotesView({
                   <span className="tabular-nums-mono">
                     {saveState === 'saving' ? 'Saving...' : 'Saved'} · {wordCount} words
                   </span>
+                  <button
+                    type="button"
+                    disabled={formattingMath || !draftContent.trim()}
+                    onClick={() => void handleFormatNoteEquations()}
+                    title="Convert raw or garbled equation symbols in this note to clean LaTeX"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#E5EFE9] hover:bg-[#D5E6DC] text-[#2D4A3E] rounded-md whitespace-nowrap disabled:opacity-50"
+                  >
+                    {formattingMath ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3 h-3" />
+                    )}
+                    {formattingMath ? 'Formatting...' : 'Format Math'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => setPreviewMode((p) => !p)}

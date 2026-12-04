@@ -521,7 +521,9 @@ ${sourceBlock}`;
                   },
                 },
                 {
-                  text: 'Extract and convert the full contents of this document into clean, well-structured Markdown notes. Preserve headings, lists, code blocks, and key details accurately without adding commentary.',
+                  text:
+                    'Extract and convert the full contents of this document into clean, well-structured Markdown notes. Preserve headings, lists, code blocks, and key details accurately without adding commentary. ' +
+                    'Convert all mathematical equations, formulas, variables, Greek symbols, and fractions into standard ASCII LaTeX ($...$ inline, blank-line-separated $$...$$ display blocks), and never wrap equations in backticks.',
                 },
               ],
             },
@@ -537,6 +539,61 @@ ${sourceBlock}`;
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Document extraction failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
+  // --- Clean & Convert Raw/Garbled Equations in Existing Notes into LaTeX ---
+  router.post(
+    '/api/notes/format-equations',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
+        return;
+      }
+
+      const { content } = req.body as { content?: string };
+      if (!content || typeof content !== 'string' || !content.trim()) {
+        res.status(400).json({ error: 'Note content is required.' });
+        return;
+      }
+
+      try {
+        const response = await ai.models.generateContent({
+          model: GEMINI_TEXT_MODEL,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Clean up the mathematical equations, formulas, and non-text symbols in the following Markdown note so every equation renders cleanly in KaTeX.
+
+Rules:
+- Preserve all headings, prose, lists, citations, links, images, and code blocks faithfully without summarizing or dropping details.
+- Convert any raw Unicode math symbols (e.g. 𝑥, 𝑦, 𝑓, ∑, ∫, α, β, λ, ∈, ∀, ≤, broken stacked fractions, or plain-text formula fragments) into standard ASCII LaTeX wrapped in $...$ (inline, no inner padding spaces) or blank-line-separated $$...$$ (display blocks).
+- Ensure any existing LaTeX equations are properly delimited with $...$ or blank-line-separated $$...$$ (never wrapped in backticks or \`\`\`latex fences).
+- Return ONLY the cleaned Markdown note text without commentary.
+
+Note content:
+${content.slice(0, 48000)}`,
+                },
+              ],
+            },
+          ],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+
+        const formatted = (response.text || '').trim();
+        res.json({
+          content: (formatted || content).slice(0, 48000),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Equation formatting failed';
         res.status(502).json({ error: msg });
       }
     }
