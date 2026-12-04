@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
 import {
   ArrowDown,
   ArrowUpRight,
@@ -11,6 +10,7 @@ import {
   Download,
   FilePlus2,
   HardDrive,
+  Image as ImageIcon,
   Layers,
   Loader2,
   MessageSquare,
@@ -28,6 +28,7 @@ import type {
   DriveFileItem,
   ExternalTriageItem,
   GoalItem,
+  ImageGenerationMode,
   LifeLesson,
   NoteCollection,
   NoteItem,
@@ -46,6 +47,34 @@ import {
   syncNotebookDocToDrive,
 } from '../lib/api';
 import { ARANYA_EASE, ARANYA_SPRING } from '../components/MotionPrimitives';
+import { RichMarkdown } from '../components/RichMarkdown';
+
+const IMAGE_MODE_META: Record<
+  ImageGenerationMode,
+  { label: string; title: string; className: string }
+> = {
+  auto: {
+    label: 'Visuals: Auto',
+    title: 'Gemini automatically generates diagrams or images when helpful or requested',
+    className: 'bg-[#E5EFE9] border-[#2D4A3E]/30 text-[#2D4A3E]',
+  },
+  always: {
+    label: 'Visuals: Force Image',
+    title: 'Always generate an image or diagram with Gemini Nano Banana 2.1 for this prompt',
+    className: 'bg-[#F6E9E4] border-[#A84B2F]/40 text-[#A84B2F]',
+  },
+  off: {
+    label: 'Math & Text Only',
+    title: 'Disable image generation and reply with formatted text and LaTeX equations only',
+    className: 'bg-[#F7F4EC] border-[#E2DBD0] text-[#5E635C]',
+  },
+};
+
+function nextImageMode(mode: ImageGenerationMode): ImageGenerationMode {
+  if (mode === 'auto') return 'always';
+  if (mode === 'always') return 'off';
+  return 'auto';
+}
 
 interface NotebookChatViewProps {
   showDevanagari: boolean;
@@ -113,6 +142,8 @@ export function NotebookChatView({
   const [customSourceText, setCustomSourceText] = useState('');
   const [nbQuestion, setNbQuestion] = useState('');
   const [nbStreamingText, setNbStreamingText] = useState('');
+  const [nbStatus, setNbStatus] = useState('');
+  const [nbImageMode, setNbImageMode] = useState<ImageGenerationMode>('auto');
   const [nbBusy, setNbBusy] = useState(false);
   const [studioGenerating, setStudioGenerating] = useState<string | null>(null);
   const [flippedCardMap, setFlippedCardMap] = useState<Record<string, boolean>>({});
@@ -128,6 +159,8 @@ export function NotebookChatView({
   const [selectedChatId, setSelectedChatId] = useState<string | null>(aiChats[0]?.id || null);
   const [chatInput, setChatInput] = useState('');
   const [chatStreamingText, setChatStreamingText] = useState('');
+  const [chatStatus, setChatStatus] = useState('');
+  const [chatImageMode, setChatImageMode] = useState<ImageGenerationMode>('auto');
   const [chatBusy, setChatBusy] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -403,6 +436,7 @@ export function NotebookChatView({
     setNbQuestion('');
     setNbBusy(true);
     setNbStreamingText('');
+    setNbStatus('');
     const controller = new AbortController();
     nbAbortRef.current = controller;
 
@@ -418,9 +452,14 @@ export function NotebookChatView({
           })),
           history: activeNotebook.messages.map((m) => ({ role: m.role, content: m.content })),
           question: userMsg.content,
+          imageMode: nbImageMode,
         },
-        (acc) => setNbStreamingText(acc),
-        controller.signal
+        (acc) => {
+          setNbStatus('');
+          setNbStreamingText(acc);
+        },
+        controller.signal,
+        (status) => setNbStatus(status)
       );
 
       const assistantMsg: ChatMessage = {
@@ -437,12 +476,13 @@ export function NotebookChatView({
     } finally {
       nbAbortRef.current = null;
       setNbStreamingText('');
+      setNbStatus('');
       setNbBusy(false);
     }
   };
 
   const handleRunStudioGenerator = async (
-    kind: 'study-guide' | 'briefing-outline' | 'flashcards'
+    kind: 'study-guide' | 'briefing-outline' | 'flashcards' | 'visual-diagram'
   ) => {
     if (!activeNotebook || studioGenerating) return;
     const enabledSources = activeNotebook.sources.filter((s) => s.enabled);
@@ -483,7 +523,10 @@ export function NotebookChatView({
   };
 
   // --- Aranya Companion Chat Handler ---
-  const handleSendChat = async (promptOverride?: string) => {
+  const handleSendChat = async (
+    promptOverride?: string,
+    imageModeOverride?: ImageGenerationMode
+  ) => {
     const text = (promptOverride ?? chatInput).trim();
     if (!text || chatBusy) return;
 
@@ -513,6 +556,7 @@ export function NotebookChatView({
     setChatInput('');
     setChatBusy(true);
     setChatStreamingText('');
+    setChatStatus('');
     const controller = new AbortController();
     chatAbortRef.current = controller;
 
@@ -525,9 +569,14 @@ export function NotebookChatView({
           workspaceContext: chat.includeWorkspaceContext
             ? workspaceContextSnapshot
             : undefined,
+          imageMode: imageModeOverride ?? chatImageMode,
         },
-        (acc) => setChatStreamingText(acc),
-        controller.signal
+        (acc) => {
+          setChatStatus('');
+          setChatStreamingText(acc);
+        },
+        controller.signal,
+        (status) => setChatStatus(status)
       );
 
       const assistantMsg: ChatMessage = {
@@ -544,6 +593,7 @@ export function NotebookChatView({
     } finally {
       chatAbortRef.current = null;
       setChatStreamingText('');
+      setChatStatus('');
       setChatBusy(false);
     }
   };
@@ -931,71 +981,123 @@ export function NotebookChatView({
                   {activeNotebook.messages.map((m) => (
                     <div
                       key={m.id}
-                      className={`text-sm ${
+                      className={`group text-sm ${
                         m.role === 'user'
                           ? 'bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl p-4 ml-8'
-                          : 'aranya-prose pr-4'
+                          : 'pr-2'
                       }`}
                     >
-                      <p className="text-[11px] font-medium text-[#5E635C] mb-1">
-                        {m.role === 'user' ? 'You' : 'Aranya Notebook · Gemini'}
-                      </p>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <p className="text-[11px] font-medium text-[#5E635C]">
+                          {m.role === 'user' ? 'You' : 'Aranya Notebook · Gemini'}
+                        </p>
+                        {m.role === 'assistant' && (
+                          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyMessage(m.id, m.content)}
+                              title="Copy response"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#1E221F] hover:bg-[#EFEAE0] rounded-md transition-colors"
+                            >
+                              {copiedMsgId === m.id ? (
+                                <Check className="w-3 h-3 text-[#2D4A3E]" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              {copiedMsgId === m.id ? 'Copied' : 'Copy'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void onSaveArtifactAsNote(
+                                  activeNotebook.title,
+                                  m.content,
+                                  'Course Notes'
+                                )
+                              }
+                              title="Save as Note"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#2D4A3E] hover:bg-[#E5EFE9] rounded-md transition-colors"
+                            >
+                              <FilePlus2 className="w-3 h-3" />
+                              Save Note
+                            </button>
+                          </div>
+                        )}
+                      </div>
                       {m.role === 'user' ? (
                         <p className="text-[#1E221F] whitespace-pre-wrap">{m.content}</p>
                       ) : (
-                        <Markdown>{m.content}</Markdown>
+                        <RichMarkdown>{m.content}</RichMarkdown>
                       )}
                     </div>
                   ))}
 
-                  {nbStreamingText && (
-                    <div className="aranya-prose text-sm pr-4">
-                      <p className="text-[11px] font-medium text-[#2D4A3E] mb-1">
-                        Synthesizing from sources...
+                  {(nbStreamingText || (nbBusy && nbStatus)) && (
+                    <div className="text-sm pr-2 space-y-2">
+                      <p className="text-[11px] font-medium text-[#2D4A3E] flex items-center gap-1.5">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        {nbStatus || 'Synthesizing from sources...'}
                       </p>
-                      <Markdown>{nbStreamingText}</Markdown>
+                      {nbStreamingText && <RichMarkdown>{nbStreamingText}</RichMarkdown>}
                     </div>
                   )}
 
-                  {activeNotebook.messages.length === 0 && !nbStreamingText && (
+                  {activeNotebook.messages.length === 0 && !nbStreamingText && !nbBusy && (
                     <div className="py-10 text-center space-y-2">
                       <p className="text-sm text-[#5E635C]">
-                        Ask a question across your selected sources—for example, comparing two lecture concepts or extracting open research questions.
+                        Ask a question across your selected sources—equations render in LaTeX, and Gemini can automatically generate diagrams or illustrations right inside your prompt.
                       </p>
                     </div>
                   )}
                 </div>
 
-                <form onSubmit={handleAskNotebook} className="pt-4 border-t border-[#EFEAE0] flex gap-2">
-                  <input
-                    type="text"
-                    value={nbQuestion}
-                    onChange={(e) => setNbQuestion(e.target.value)}
-                    placeholder="Ask across your selected sources..."
-                    disabled={nbBusy}
-                    className="flex-1 px-3.5 py-2.5 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl focus:outline-none focus:border-[#2D4A3E] focus:ring-2 focus:ring-[#2D4A3E]/15 transition-all"
-                  />
-                  {nbBusy ? (
+                <div className="pt-3 border-t border-[#EFEAE0] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
                       type="button"
-                      onClick={() => nbAbortRef.current?.abort()}
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl whitespace-nowrap"
+                      disabled={nbBusy}
+                      onClick={() => setNbImageMode((prev) => nextImageMode(prev))}
+                      title={IMAGE_MODE_META[nbImageMode].title}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border rounded-full transition-colors disabled:opacity-50 ${IMAGE_MODE_META[nbImageMode].className}`}
                     >
-                      <Square className="w-3 h-3 fill-current" />
-                      Stop
+                      <ImageIcon className="w-3 h-3" />
+                      {IMAGE_MODE_META[nbImageMode].label}
                     </button>
-                  ) : (
-                    <motion.button
-                      whileTap={{ scale: 0.97 }}
-                      type="submit"
-                      disabled={!nbQuestion.trim()}
-                      className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      Ask
-                    </motion.button>
-                  )}
-                </form>
+                    <span className="text-[11px] text-[#5E635C]">
+                      Supports LaTeX ($...$ / $$...$$) &amp; automatic Gemini visuals
+                    </span>
+                  </div>
+                  <form onSubmit={handleAskNotebook} className="flex gap-2">
+                    <input
+                      type="text"
+                      value={nbQuestion}
+                      onChange={(e) => setNbQuestion(e.target.value)}
+                      placeholder="Ask across sources, derive equations, or request a diagram/image..."
+                      disabled={nbBusy}
+                      className="flex-1 px-3.5 py-2.5 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl focus:outline-none focus:border-[#2D4A3E] focus:ring-2 focus:ring-[#2D4A3E]/15 transition-all"
+                    />
+                    {nbBusy ? (
+                      <button
+                        type="button"
+                        onClick={() => nbAbortRef.current?.abort()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl whitespace-nowrap"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        Stop
+                      </button>
+                    ) : (
+                      <motion.button
+                        whileTap={{ scale: 0.97 }}
+                        type="submit"
+                        disabled={!nbQuestion.trim()}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        Ask
+                      </motion.button>
+                    )}
+                  </form>
+                </div>
               </>
             )}
           </section>
@@ -1012,25 +1114,33 @@ export function NotebookChatView({
             <div className="grid grid-cols-1 gap-2">
               {(
                 [
-                  { id: 'study-guide', label: 'Generate Study Guide & Concepts' },
-                  { id: 'briefing-outline', label: 'Generate Essay / Briefing Outline' },
-                  { id: 'flashcards', label: 'Generate Active-Recall Flashcards' },
+                  { id: 'study-guide', label: 'Generate Study Guide & Equations', icon: Sparkles },
+                  { id: 'briefing-outline', label: 'Generate Essay / Briefing Outline', icon: Sparkles },
+                  { id: 'flashcards', label: 'Generate Active-Recall Flashcards', icon: Sparkles },
+                  { id: 'visual-diagram', label: 'Generate Visual Concept Diagram', icon: ImageIcon },
                 ] as const
-              ).map((btn) => (
-                <button
-                  key={btn.id}
-                  type="button"
-                  disabled={!activeNotebook || Boolean(studioGenerating)}
-                  onClick={() => void handleRunStudioGenerator(btn.id)}
-                  className="w-full text-left flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-[#1E221F] bg-[#F7F4EC] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-lg transition-colors disabled:opacity-50"
-                >
-                  <span className="flex items-center gap-2">
-                    <Sparkles className="w-3.5 h-3.5 text-[#2D4A3E]" />
-                    {btn.label}
-                  </span>
-                  {studioGenerating === btn.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                </button>
-              ))}
+              ).map((btn) => {
+                const Icon = btn.icon;
+                return (
+                  <button
+                    key={btn.id}
+                    type="button"
+                    disabled={!activeNotebook || Boolean(studioGenerating)}
+                    onClick={() => void handleRunStudioGenerator(btn.id)}
+                    className="w-full text-left flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-[#1E221F] bg-[#F7F4EC] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-lg transition-colors disabled:opacity-50"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Icon
+                        className={`w-3.5 h-3.5 ${
+                          btn.id === 'visual-diagram' ? 'text-[#A84B2F]' : 'text-[#2D4A3E]'
+                        }`}
+                      />
+                      {btn.label}
+                    </span>
+                    {studioGenerating === btn.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Generated Artifacts */}
@@ -1083,9 +1193,9 @@ export function NotebookChatView({
                               <p className="text-[10px] uppercase tracking-wider text-[#A84B2F] font-medium">
                                 {flipped ? 'Answer' : `Card ${idx + 1} · Click to reveal`}
                               </p>
-                              <p className="text-xs text-[#1E221F] leading-relaxed">
-                                {flipped ? fc.back : fc.front}
-                              </p>
+                              <div className="text-xs text-[#1E221F] leading-relaxed">
+                                <RichMarkdown compact>{flipped ? fc.back : fc.front}</RichMarkdown>
+                              </div>
                               {flipped && fc.sourceRef && (
                                 <p className="text-[10px] text-[#5E635C]">
                                   Source: {fc.sourceRef}
@@ -1096,8 +1206,10 @@ export function NotebookChatView({
                         })}
                       </div>
                     ) : (
-                      <div className="aranya-prose text-xs text-[#1E221F] max-h-60 overflow-y-auto">
-                        <Markdown>{art.content || ''}</Markdown>
+                      <div className="max-h-80 overflow-y-auto">
+                        <RichMarkdown className="text-xs text-[#1E221F]">
+                          {art.content || ''}
+                        </RichMarkdown>
                       </div>
                     )}
                   </div>
@@ -1281,25 +1393,25 @@ export function NotebookChatView({
                     {m.role === 'user' ? (
                       <p className="text-[#1E221F] whitespace-pre-wrap">{m.content}</p>
                     ) : (
-                      <Markdown>{m.content}</Markdown>
+                      <RichMarkdown>{m.content}</RichMarkdown>
                     )}
                   </motion.div>
                 ))}
               </AnimatePresence>
 
-              {chatStreamingText && (
+              {(chatStreamingText || (chatBusy && chatStatus)) && (
                 <motion.div
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
-                  className="aranya-prose text-sm max-w-[72ch] bg-[#FFFDF9] border border-[#2D4A3E]/25 rounded-2xl rounded-tl-sm p-4"
+                  className="text-sm max-w-[72ch] bg-[#FFFDF9] border border-[#2D4A3E]/25 rounded-2xl rounded-tl-sm p-4 space-y-2"
                 >
-                  <div className="flex items-center gap-2 mb-1.5">
+                  <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-[#2D4A3E] animate-bindu-breathe" />
                     <p className="text-[11px] font-medium text-[#2D4A3E]">
-                      Aranya · Synthesizing...
+                      {chatStatus || 'Aranya · Synthesizing...'}
                     </p>
                   </div>
-                  <Markdown>{chatStreamingText}</Markdown>
+                  {chatStreamingText && <RichMarkdown>{chatStreamingText}</RichMarkdown>}
                 </motion.div>
               )}
 
@@ -1353,37 +1465,56 @@ export function NotebookChatView({
 
             {/* Interactive Modern Chat Bar */}
             <div className="pt-3 border-t border-[#EFEAE0] space-y-2.5">
-              {/* Quick-action chips */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                {[
-                  {
-                    label: '/plan-blocks',
-                    prompt: 'Design my Ekagrata focus blocks for today based on my open tasks and deadlines.',
-                  },
-                  {
-                    label: '/neti-neti',
-                    prompt: 'Apply Neti Neti: which 3 tasks matter most right now, and what should I defer?',
-                  },
-                  {
-                    label: '/study-sprint',
-                    prompt: 'Turn my active course modules into a 45-minute active-recall study sprint.',
-                  },
-                  {
-                    label: '/weekly-synthesis',
-                    prompt: 'Synthesize my progress across goals, tasks, and courses this week.',
-                  },
-                ].map((chip) => (
-                  <motion.button
-                    key={chip.label}
-                    whileTap={{ scale: 0.96 }}
-                    type="button"
-                    disabled={chatBusy}
-                    onClick={() => void handleSendChat(chip.prompt)}
-                    className="px-2.5 py-1 text-[11px] font-mono text-[#5E635C] hover:text-[#2D4A3E] bg-[#F7F4EC] hover:bg-[#E5EFE9] border border-[#E2DBD0] hover:border-[#2D4A3E]/40 rounded-full transition-colors disabled:opacity-50"
-                  >
-                    {chip.label}
-                  </motion.button>
-                ))}
+              {/* Quick-action chips & Visual mode control */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    {
+                      label: '/plan-blocks',
+                      prompt: 'Design my Ekagrata focus blocks for today based on my open tasks and deadlines.',
+                      mode: undefined,
+                    },
+                    {
+                      label: '/neti-neti',
+                      prompt: 'Apply Neti Neti: which 3 tasks matter most right now, and what should I defer?',
+                      mode: undefined,
+                    },
+                    {
+                      label: '/study-sprint',
+                      prompt: 'Turn my active course modules into a 45-minute active-recall study sprint.',
+                      mode: undefined,
+                    },
+                    {
+                      label: '/visualize',
+                      prompt:
+                        chatInput.trim() ||
+                        'Create a clear visual diagram illustrating my primary current study or project focus.',
+                      mode: 'always' as ImageGenerationMode,
+                    },
+                  ].map((chip) => (
+                    <motion.button
+                      key={chip.label}
+                      whileTap={{ scale: 0.96 }}
+                      type="button"
+                      disabled={chatBusy}
+                      onClick={() => void handleSendChat(chip.prompt, chip.mode)}
+                      className="px-2.5 py-1 text-[11px] font-mono text-[#5E635C] hover:text-[#2D4A3E] bg-[#F7F4EC] hover:bg-[#E5EFE9] border border-[#E2DBD0] hover:border-[#2D4A3E]/40 rounded-full transition-colors disabled:opacity-50"
+                    >
+                      {chip.label}
+                    </motion.button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={chatBusy}
+                  onClick={() => setChatImageMode((prev) => nextImageMode(prev))}
+                  title={IMAGE_MODE_META[chatImageMode].title}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border rounded-full transition-colors disabled:opacity-50 ${IMAGE_MODE_META[chatImageMode].className}`}
+                >
+                  <ImageIcon className="w-3 h-3" />
+                  {IMAGE_MODE_META[chatImageMode].label}
+                </button>
               </div>
 
               <form

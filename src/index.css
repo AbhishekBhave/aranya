@@ -197,3 +197,28 @@
   background-color: transparent;
   padding: 0;
 }
+
+/* KaTeX math equation formatting inside editorial prose */
+.aranya-prose .katex-display {
+  margin: 0.9rem 0;
+  padding: 0.75rem 1rem;
+  background-color: #F7F4EC;
+  border: 1px solid #E2DBD0;
+  border-radius: 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.aranya-prose .katex {
+  font-size: 1.02em;
+  color: #1E221F;
+}
+
+.aranya-prose-compact p:last-child {
+  margin-bottom: 0;
+}
+
+.aranya-prose-compact .katex-display {
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+}

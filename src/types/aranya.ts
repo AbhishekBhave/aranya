@@ -232,9 +232,11 @@ export interface FlashcardItem {
   sourceRef?: string;
 }
 
+export type ImageGenerationMode = 'auto' | 'always' | 'off';
+
 export interface NotebookArtifact {
   id: string;
-  kind: 'study-guide' | 'briefing-outline' | 'flashcards';
+  kind: 'study-guide' | 'briefing-outline' | 'flashcards' | 'visual-diagram';
   title: string;
   content?: string;
   flashcards?: FlashcardItem[];

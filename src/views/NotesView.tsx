@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
+import { RichMarkdown } from '../components/RichMarkdown';
 import {
   ArrowUpRight,
   Download,
@@ -702,9 +702,9 @@ export function NotesView({
               {/* Markdown Canvas (65–72ch comfortable reading measure) */}
               <div className="flex-1 max-w-[70ch]">
                 {previewMode ? (
-                  <div className="aranya-prose text-sm text-[#1E221F]">
-                    <Markdown>{draftContent || '*No content yet.*'}</Markdown>
-                  </div>
+                  <RichMarkdown className="text-sm text-[#1E221F]">
+                    {draftContent || '*No content yet.*'}
+                  </RichMarkdown>
                 ) : (
                   <textarea
                     value={draftContent}

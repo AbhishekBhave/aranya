@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
-import { extractText } from 'unpdf';
 import mammoth from 'mammoth';
+import { extractPdfNoteContent } from './pdfExtract.ts';
 import {
   decryptJsonPayload,
   encryptJsonPayload,
@@ -1737,8 +1737,8 @@ export function createIntegrationsRouter() {
           const lower = meta.name.toLowerCase();
           if (meta.mimeType === 'application/pdf' || lower.endsWith('.pdf')) {
             const ab = await dlResp.arrayBuffer();
-            const { text } = await extractText(new Uint8Array(ab), { mergePages: true });
-            content = typeof text === 'string' ? text : '';
+            const extracted = await extractPdfNoteContent(Buffer.from(ab));
+            content = extracted.content;
           } else if (
             meta.mimeType ===
               'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||

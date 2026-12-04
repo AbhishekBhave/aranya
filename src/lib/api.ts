@@ -4,6 +4,7 @@ import type {
   DriveFileItem,
   EmailSyncRunResponse,
   FlashcardItem,
+  ImageGenerationMode,
   IntegrationsFeedResponse,
 } from '../types/aranya';
 
@@ -253,7 +254,8 @@ async function consumeSseStream(
   url: string,
   body: Record<string, unknown>,
   onChunk: (text: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onStatus?: (status: string) => void
 ): Promise<string> {
   const headers = await buildAuthHeaders();
   const res = await fetch(url, {
@@ -290,10 +292,14 @@ async function consumeSseStream(
       if (!payloadStr) continue;
       const parsed = JSON.parse(payloadStr) as {
         chunk?: string;
+        status?: string;
         done?: boolean;
         error?: string;
       };
       if (parsed.error) throw new Error(parsed.error);
+      if (parsed.status) {
+        onStatus?.(parsed.status);
+      }
       if (parsed.chunk) {
         fullText += parsed.chunk;
         onChunk(fullText);
@@ -309,11 +315,13 @@ export function streamGeminiChat(
     history: { role: 'user' | 'assistant'; content: string }[];
     message: string;
     workspaceContext?: string;
+    imageMode?: ImageGenerationMode;
   },
   onChunk: (accumulatedText: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onStatus?: (status: string) => void
 ): Promise<string> {
-  return consumeSseStream('/api/gemini/chat', params, onChunk, signal);
+  return consumeSseStream('/api/gemini/chat', params, onChunk, signal, onStatus);
 }
 
 export function streamNotebookQuery(
@@ -322,19 +330,21 @@ export function streamNotebookQuery(
     sources: { title: string; kind: string; content: string }[];
     history: { role: 'user' | 'assistant'; content: string }[];
     question: string;
+    imageMode?: ImageGenerationMode;
   },
   onChunk: (accumulatedText: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onStatus?: (status: string) => void
 ): Promise<string> {
-  return consumeSseStream('/api/gemini/notebook/query', params, onChunk, signal);
+  return consumeSseStream('/api/gemini/notebook/query', params, onChunk, signal, onStatus);
 }
 
 export async function generateNotebookStudioArtifact(params: {
   notebookTitle: string;
-  kind: 'study-guide' | 'briefing-outline' | 'flashcards';
+  kind: 'study-guide' | 'briefing-outline' | 'flashcards' | 'visual-diagram';
   sources: { title: string; kind: string; content: string }[];
 }): Promise<{
-  kind: 'study-guide' | 'briefing-outline' | 'flashcards';
+  kind: 'study-guide' | 'briefing-outline' | 'flashcards' | 'visual-diagram';
   title: string;
   content?: string;
   flashcards?: FlashcardItem[];
