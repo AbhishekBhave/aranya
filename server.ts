@@ -23,6 +23,13 @@ async function startServer() {
   app.use(createIntegrationsRouter());
   app.use(createGeminiRouter());
 
+  // Never let unknown /api/* routes fall through to Vite's SPA HTML fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({
+      error: 'API route not found. Restart the dev server if backend routes were recently updated.',
+    });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },

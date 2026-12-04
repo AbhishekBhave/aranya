@@ -30,6 +30,7 @@ import {
   createGoal,
   createLifeLesson,
   createNote,
+  createNotesBatch,
   createNotebook,
   createTask,
   deleteAiChat,
@@ -1168,6 +1169,7 @@ export default function App() {
               driveFiles={feed?.driveFiles || []}
               googleConnected={Boolean(feed?.health.google.connected)}
               onCreateNote={(input) => createNote(user.uid, input)}
+              onCreateNotesBatch={(inputs) => createNotesBatch(user.uid, inputs)}
               onUpdateNote={(noteId, patch) => updateNote(user.uid, noteId, patch)}
               onDeleteNote={async (noteId) => {
                 await deleteNote(user.uid, noteId);

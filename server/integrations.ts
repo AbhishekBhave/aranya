@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
+import { extractText } from 'unpdf';
+import mammoth from 'mammoth';
 import {
   decryptJsonPayload,
   encryptJsonPayload,
@@ -1459,6 +1461,85 @@ export function createIntegrationsRouter() {
     }
   );
 
+  // --- Google Drive Search (name + fullText) ---
+  router.get(
+    '/api/google/drive/search',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
+        res.status(401).json({ error: 'Reconnect Google Suite to search Google Drive.' });
+        return;
+      }
+
+      const rawQ = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+      const escaped = rawQ.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      const driveQuery = escaped
+        ? `trashed = false and (name contains '${escaped}' or fullText contains '${escaped}')`
+        : 'trashed = false';
+
+      try {
+        const resp = await fetch(
+          `https://www.googleapis.com/drive/v3/files?pageSize=30&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true&q=${encodeURIComponent(
+            driveQuery
+          )}&fields=files(id,name,mimeType,webViewLink,modifiedTime)`,
+          { headers: { Authorization: `Bearer ${googleToken}` } }
+        );
+        if (!resp.ok) {
+          const text = await resp.text();
+          res.status(resp.status).json({ error: `Drive search failed: ${text}` });
+          return;
+        }
+        const data = (await resp.json()) as { files?: DriveFileItem[] };
+        const files = (data.files || []).filter((f) => Boolean(f.id && f.name && f.webViewLink));
+        res.json({ files });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Drive search failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
+  // --- Google Drive Folder Contents (list all non-folder files in a folder) ---
+  router.get(
+    '/api/google/drive/folder/:folderId/files',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const googleToken = extractGoogleAccessToken(req);
+      if (!googleToken) {
+        res.status(401).json({ error: 'Reconnect Google Suite to browse Drive folders.' });
+        return;
+      }
+
+      const { folderId } = req.params;
+      if (!folderId || !/^[a-zA-Z0-9_-]+$/.test(folderId)) {
+        res.status(400).json({ error: 'Valid folderId is required.' });
+        return;
+      }
+
+      const q = `'${folderId}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
+      try {
+        const resp = await fetch(
+          `https://www.googleapis.com/drive/v3/files?pageSize=100&orderBy=name&supportsAllDrives=true&includeItemsFromAllDrives=true&q=${encodeURIComponent(
+            q
+          )}&fields=files(id,name,mimeType,webViewLink,modifiedTime)`,
+          { headers: { Authorization: `Bearer ${googleToken}` } }
+        );
+        if (!resp.ok) {
+          const text = await resp.text();
+          res.status(resp.status).json({ error: `Drive folder listing failed: ${text}` });
+          return;
+        }
+        const data = (await resp.json()) as { files?: DriveFileItem[] };
+        const files = (data.files || []).filter((f) => Boolean(f.id && f.name && f.webViewLink));
+        res.json({ files });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Drive folder listing failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
   // --- Google Drive Live Sync Bridge for Gemini Notebook / Notes ---
   router.post(
     '/api/google/drive/sync-notebook-doc',
@@ -1653,7 +1734,22 @@ export function createIntegrationsRouter() {
             res.status(dlResp.status).json({ error: `Drive file download failed: ${text}` });
             return;
           }
-          content = await dlResp.text();
+          const lower = meta.name.toLowerCase();
+          if (meta.mimeType === 'application/pdf' || lower.endsWith('.pdf')) {
+            const ab = await dlResp.arrayBuffer();
+            const { text } = await extractText(new Uint8Array(ab), { mergePages: true });
+            content = typeof text === 'string' ? text : '';
+          } else if (
+            meta.mimeType ===
+              'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+            lower.endsWith('.docx')
+          ) {
+            const ab = await dlResp.arrayBuffer();
+            const result = await mammoth.extractRawText({ buffer: Buffer.from(ab) });
+            content = result.value || '';
+          } else {
+            content = await dlResp.text();
+          }
         }
 
         res.json({

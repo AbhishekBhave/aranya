@@ -25,7 +25,9 @@ import {
   type NoteCollection,
   type NoteItem,
 } from '../types/aranya';
-import { exportDriveDocContent, extractNoteFromFile } from '../lib/api';
+import { exportDriveDocContent, extractNoteFromFile, listDriveFolderFiles, searchDriveFiles } from '../lib/api';
+import { runWithConcurrency } from '../lib/concurrency';
+import type { CreateNoteInput } from '../lib/firestore';
 
 interface NotesViewProps {
   showDevanagari: boolean;
@@ -40,6 +42,7 @@ interface NotesViewProps {
     collection: NoteCollection;
     content?: string;
   }) => Promise<string>;
+  onCreateNotesBatch: (inputs: CreateNoteInput[]) => Promise<string[]>;
   onUpdateNote: (
     noteId: string,
     patch: Partial<
@@ -67,6 +70,7 @@ export function NotesView({
   driveFiles,
   googleConnected,
   onCreateNote,
+  onCreateNotesBatch,
   onUpdateNote,
   onDeleteNote,
 }: NotesViewProps) {
@@ -77,9 +81,17 @@ export function NotesView({
   const [showDriveDrawer, setShowDriveDrawer] = useState(false);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
   const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragOverUpload, setDragOverUpload] = useState(false);
   const [importingDriveId, setImportingDriveId] = useState<string | null>(null);
+  const [driveSearchQuery, setDriveSearchQuery] = useState('');
+  const [driveSearchResults, setDriveSearchResults] = useState<DriveFileItem[] | null>(null);
+  const [activeFolderName, setActiveFolderName] = useState<string | null>(null);
+  const [searchingDrive, setSearchingDrive] = useState(false);
+  const [selectedDriveIds, setSelectedDriveIds] = useState<string[]>([]);
+  const [batchImportingDrive, setBatchImportingDrive] = useState(false);
+  const [driveImportProgress, setDriveImportProgress] = useState<{ done: number; total: number } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Local editor draft state for instant typing + debounced Firestore sync
@@ -138,28 +150,34 @@ export function NotesView({
 
   const handleUploadFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
     setUploadingFiles(true);
+    setImportProgress({ done: 0, total: files.length });
     setUploadError(null);
     const col: NoteCollection =
       collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
 
     try {
-      let lastId: string | null = null;
-      for (const file of Array.from(fileList)) {
-        const lower = file.name.toLowerCase();
-        const isPlainText =
-          file.type.startsWith('text/') ||
-          lower.endsWith('.md') ||
-          lower.endsWith('.txt') ||
-          lower.endsWith('.csv') ||
-          lower.endsWith('.json');
+      const results = await runWithConcurrency(
+        files,
+        4,
+        async (file): Promise<CreateNoteInput> => {
+          const lower = file.name.toLowerCase();
+          const isPlainText =
+            file.type.startsWith('text/') ||
+            lower.endsWith('.md') ||
+            lower.endsWith('.txt') ||
+            lower.endsWith('.csv') ||
+            lower.endsWith('.json');
 
-        let title = file.name.replace(/\.[^/.]+$/, '') || 'Uploaded Note';
-        let content = '';
+          if (isPlainText) {
+            return {
+              title: file.name.replace(/\.[^/.]+$/, '') || 'Uploaded Note',
+              collection: col,
+              content: (await file.text()).slice(0, 48000),
+            };
+          }
 
-        if (isPlainText) {
-          content = (await file.text()).slice(0, 48000);
-        } else {
           const buffer = await file.arrayBuffer();
           const bytes = new Uint8Array(buffer);
           let binary = '';
@@ -173,24 +191,44 @@ export function NotesView({
             mimeType: file.type || 'application/octet-stream',
             base64Data,
           });
-          title = extracted.title;
-          content = extracted.content;
-        }
+          return {
+            title: extracted.title,
+            collection: col,
+            content: extracted.content,
+          };
+        },
+        (done, total) => setImportProgress({ done, total })
+      );
 
-        lastId = await onCreateNote({
-          title,
-          collection: col,
-          content,
-        });
+      const preparedNotes: CreateNoteInput[] = [];
+      const failedNames: string[] = [];
+      results.forEach((res, idx) => {
+        if (res.status === 'fulfilled') {
+          preparedNotes.push(res.value);
+        } else {
+          failedNames.push(files[idx].name);
+        }
+      });
+
+      if (preparedNotes.length > 0) {
+        const createdIds = await onCreateNotesBatch(preparedNotes);
+        const lastId = createdIds[createdIds.length - 1];
+        if (lastId) {
+          setSelectedId(lastId);
+          setPreviewMode(true);
+        }
       }
-      if (lastId) {
-        setSelectedId(lastId);
-        setPreviewMode(true);
+
+      if (failedNames.length > 0) {
+        setUploadError(
+          `Imported ${preparedNotes.length} of ${files.length} files. Failed: ${failedNames.join(', ')}`
+        );
       }
     } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'Failed to upload note file.');
+      setUploadError(err instanceof Error ? err.message : 'Failed to upload note files.');
     } finally {
       setUploadingFiles(false);
+      setImportProgress(null);
       if (uploadInputRef.current) uploadInputRef.current.value = '';
     }
   };
@@ -213,6 +251,101 @@ export function NotesView({
       setUploadError(err instanceof Error ? err.message : 'Could not import Google Drive doc.');
     } finally {
       setImportingDriveId(null);
+    }
+  };
+
+  const visibleDriveFiles = driveSearchResults ?? driveFiles;
+
+  const handleSearchDrive = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setActiveFolderName(null);
+    if (!driveSearchQuery.trim()) {
+      setDriveSearchResults(null);
+      setSelectedDriveIds([]);
+      return;
+    }
+    setSearchingDrive(true);
+    setUploadError(null);
+    try {
+      const files = await searchDriveFiles(driveSearchQuery);
+      setDriveSearchResults(files);
+      setSelectedDriveIds([]);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Could not search Google Drive.');
+    } finally {
+      setSearchingDrive(false);
+    }
+  };
+
+  const handleOpenDriveFolder = async (folder: DriveFileItem) => {
+    setSearchingDrive(true);
+    setUploadError(null);
+    try {
+      const files = await listDriveFolderFiles(folder.id);
+      setDriveSearchResults(files);
+      setActiveFolderName(folder.name);
+      setSelectedDriveIds([]);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Could not open Google Drive folder.');
+    } finally {
+      setSearchingDrive(false);
+    }
+  };
+
+  const handleBatchImportDrive = async () => {
+    const targets = visibleDriveFiles.filter((f) => selectedDriveIds.includes(f.id));
+    if (targets.length === 0) return;
+    setBatchImportingDrive(true);
+    setDriveImportProgress({ done: 0, total: targets.length });
+    setUploadError(null);
+    const col: NoteCollection =
+      collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
+
+    try {
+      const results = await runWithConcurrency(
+        targets,
+        4,
+        async (file): Promise<CreateNoteInput> => {
+          const exported = await exportDriveDocContent(file.id);
+          return {
+            title: exported.title || file.name,
+            collection: col,
+            content: exported.content,
+          };
+        },
+        (done, total) => setDriveImportProgress({ done, total })
+      );
+
+      const preparedNotes: CreateNoteInput[] = [];
+      const failedNames: string[] = [];
+      results.forEach((res, idx) => {
+        if (res.status === 'fulfilled') {
+          preparedNotes.push(res.value);
+        } else {
+          failedNames.push(targets[idx].name);
+        }
+      });
+
+      if (preparedNotes.length > 0) {
+        const createdIds = await onCreateNotesBatch(preparedNotes);
+        const lastId = createdIds[createdIds.length - 1];
+        if (lastId) {
+          setSelectedId(lastId);
+          setPreviewMode(true);
+        }
+      }
+
+      setSelectedDriveIds([]);
+      if (failedNames.length > 0) {
+        setUploadError(
+          `Imported ${preparedNotes.length} of ${targets.length} Drive files. Failed: ${failedNames.join(', ')}`
+        );
+      }
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Batch Drive import failed.');
+    } finally {
+      setBatchImportingDrive(false);
+      setDriveImportProgress(null);
     }
   };
 
@@ -280,7 +413,11 @@ export function NotesView({
             ) : (
               <Upload className="w-3.5 h-3.5" />
             )}
-            {uploadingFiles ? 'Importing...' : 'Upload Note'}
+            {uploadingFiles && importProgress
+              ? `Importing ${importProgress.done}/${importProgress.total}...`
+              : uploadingFiles
+                ? 'Importing...'
+                : 'Upload Note'}
           </button>
           <button
             type="button"
@@ -588,7 +725,7 @@ export function NotesView({
         {showDriveDrawer && (
           <aside className="lg:col-span-3 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold text-[#1E221F]">Google Drive References</h3>
+              <h3 className="text-xs font-semibold text-[#1E221F]">Google Drive</h3>
               <button
                 type="button"
                 onClick={() => setShowDriveDrawer(false)}
@@ -599,59 +736,174 @@ export function NotesView({
             </div>
             {!googleConnected ? (
               <p className="text-xs text-[#5E635C] leading-relaxed">
-                Reconnect Google Suite in Integrations to browse and attach your Google Docs and Drive planning sheets here.
+                Reconnect Google Suite in Integrations to search and import your Google Docs and Drive files here.
               </p>
-            ) : driveFiles.length === 0 ? (
-              <p className="text-xs text-[#5E635C]">No recent Drive files returned.</p>
             ) : (
-              <div className="divide-y divide-[#EFEAE0] max-h-[540px] overflow-y-auto">
-                {driveFiles.map((file) => {
-                  const alreadyAttached = activeNote?.driveAttachments.some(
-                    (a) => a.id === file.id
-                  );
-                  return (
-                    <div key={file.id} className="py-2.5 space-y-1">
-                      <a
-                        href={file.webViewLink}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-xs font-medium text-[#1E221F] hover:text-[#2D4A3E] inline-flex items-center gap-1 break-words"
+              <>
+                <form onSubmit={(e) => void handleSearchDrive(e)} className="flex gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3 h-3 text-[#5E635C] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={driveSearchQuery}
+                      onChange={(e) => setDriveSearchQuery(e.target.value)}
+                      placeholder="Search Drive (e.g. CSE 2231)..."
+                      className="w-full pl-7 pr-2 py-1.5 text-xs bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={searchingDrive}
+                    className="px-2.5 py-1.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-lg disabled:opacity-50"
+                  >
+                    {searchingDrive ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Find'}
+                  </button>
+                </form>
+
+                {driveSearchResults !== null && (
+                  <div className="flex items-center justify-between text-[11px] text-[#5E635C]">
+                    <span className="truncate">
+                      {activeFolderName ? `Folder: ${activeFolderName} (${visibleDriveFiles.length})` : `${visibleDriveFiles.length} matches`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDriveSearchQuery('');
+                        setDriveSearchResults(null);
+                        setActiveFolderName(null);
+                        setSelectedDriveIds([]);
+                      }}
+                      className="text-[#2D4A3E] hover:underline shrink-0 ml-2"
+                    >
+                      Show recent
+                    </button>
+                  </div>
+                )}
+
+                {visibleDriveFiles.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 py-1 border-y border-[#EFEAE0] text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedDriveIds(
+                          selectedDriveIds.length === visibleDriveFiles.length
+                            ? []
+                            : visibleDriveFiles.map((f) => f.id)
+                        )
+                      }
+                      className="text-[#5E635C] hover:text-[#1E221F]"
+                    >
+                      {selectedDriveIds.length === visibleDriveFiles.length ? 'Clear all' : 'Select all'}
+                    </button>
+                    {selectedDriveIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={batchImportingDrive}
+                        onClick={() => void handleBatchImportDrive()}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#A84B2F] text-[#FFFDF9] font-medium hover:bg-[#8E3E26] disabled:opacity-50"
                       >
-                        {file.name}
-                        <ArrowUpRight className="w-3 h-3 shrink-0" />
-                      </a>
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#5E635C]">
-                        <span>{file.modifiedTime ? file.modifiedTime.slice(0, 10) : 'Drive'}</span>
-                        <div className="flex items-center gap-2.5">
-                          <button
-                            type="button"
-                            disabled={importingDriveId === file.id}
-                            onClick={() => void handleImportDriveAsNote(file)}
-                            className="inline-flex items-center gap-1 text-[#A84B2F] font-medium hover:underline disabled:opacity-45"
-                          >
-                            {importingDriveId === file.id ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
+                        {batchImportingDrive ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Download className="w-3 h-3" />
+                        )}
+                        {batchImportingDrive && driveImportProgress
+                          ? `${driveImportProgress.done}/${driveImportProgress.total}...`
+                          : `Import (${selectedDriveIds.length})`}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {visibleDriveFiles.length === 0 ? (
+                  <p className="text-xs text-[#5E635C] py-2">
+                    {driveSearchResults !== null
+                      ? 'No Drive files matched that search.'
+                      : 'No recent Drive files returned.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[#EFEAE0] max-h-[500px] overflow-y-auto">
+                    {visibleDriveFiles.map((file) => {
+                      const isFolder = file.mimeType === 'application/vnd.google-apps.folder';
+                      const alreadyAttached = activeNote?.driveAttachments.some(
+                        (a) => a.id === file.id
+                      );
+                      const checked = selectedDriveIds.includes(file.id);
+                      return (
+                        <div key={file.id} className="py-2.5 space-y-1">
+                          <div className="flex items-start gap-2">
+                            {isFolder ? (
+                              <FolderOpen className="w-3.5 h-3.5 text-[#A84B2F] shrink-0 mt-0.5" />
                             ) : (
-                              <Download className="w-3 h-3" />
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  setSelectedDriveIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, file.id]
+                                      : prev.filter((id) => id !== file.id)
+                                  );
+                                }}
+                                aria-label={`Select ${file.name}`}
+                                className="mt-0.5 rounded accent-[#2D4A3E]"
+                              />
                             )}
-                            Import Note
-                          </button>
-                          {activeNote && (
-                            <button
-                              type="button"
-                              disabled={alreadyAttached}
-                              onClick={() => void handleAttachDriveFile(file)}
-                              className="text-[#2D4A3E] font-medium hover:underline disabled:opacity-45"
+                            <a
+                              href={file.webViewLink}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-xs font-medium text-[#1E221F] hover:text-[#2D4A3E] inline-flex items-center gap-1 break-words flex-1 min-w-0"
                             >
-                              {alreadyAttached ? 'Attached' : '+ Attach'}
-                            </button>
-                          )}
+                              <span className="truncate">{file.name}</span>
+                              <ArrowUpRight className="w-3 h-3 shrink-0" />
+                            </a>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pl-5 text-[11px] text-[#5E635C]">
+                            <span>{isFolder ? 'Folder' : file.modifiedTime ? file.modifiedTime.slice(0, 10) : 'Drive'}</span>
+                            {isFolder ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenDriveFolder(file)}
+                                className="inline-flex items-center gap-1 text-[#2D4A3E] font-medium hover:underline"
+                              >
+                                <FolderOpen className="w-3 h-3" />
+                                Open Folder
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-2.5">
+                                <button
+                                  type="button"
+                                  disabled={importingDriveId === file.id}
+                                  onClick={() => void handleImportDriveAsNote(file)}
+                                  className="inline-flex items-center gap-1 text-[#A84B2F] font-medium hover:underline disabled:opacity-45"
+                                >
+                                  {importingDriveId === file.id ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Download className="w-3 h-3" />
+                                  )}
+                                  Import Note
+                                </button>
+                                {activeNote && (
+                                  <button
+                                    type="button"
+                                    disabled={alreadyAttached}
+                                    onClick={() => void handleAttachDriveFile(file)}
+                                    className="text-[#2D4A3E] font-medium hover:underline disabled:opacity-45"
+                                  >
+                                    {alreadyAttached ? 'Attached' : '+ Attach'}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
           </aside>
         )}

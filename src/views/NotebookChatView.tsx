@@ -40,6 +40,7 @@ import { makeSafeId } from '../lib/firestore';
 import {
   exportDriveDocContent,
   generateNotebookStudioArtifact,
+  searchDriveFiles,
   streamGeminiChat,
   streamNotebookQuery,
   syncNotebookDocToDrive,
@@ -118,6 +119,9 @@ export function NotebookChatView({
   const [syncingDriveNb, setSyncingDriveNb] = useState(false);
   const [syncedDriveUrl, setSyncedDriveUrl] = useState<string | null>(null);
   const [importingDriveSrcId, setImportingDriveSrcId] = useState<string | null>(null);
+  const [nbDriveQuery, setNbDriveQuery] = useState('');
+  const [nbDriveResults, setNbDriveResults] = useState<DriveFileItem[] | null>(null);
+  const [searchingNbDrive, setSearchingNbDrive] = useState(false);
   const nbAbortRef = useRef<AbortController | null>(null);
 
   // --- Chat State ---
@@ -294,6 +298,23 @@ export function NotebookChatView({
     ta.style.height = 'auto';
     ta.style.height = `${Math.min(160, Math.max(44, ta.scrollHeight))}px`;
   }, [chatInput]);
+
+  const handleSearchNbDrive = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!nbDriveQuery.trim()) {
+      setNbDriveResults(null);
+      return;
+    }
+    setSearchingNbDrive(true);
+    try {
+      const files = await searchDriveFiles(nbDriveQuery);
+      setNbDriveResults(files);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Drive search failed', 'error');
+    } finally {
+      setSearchingNbDrive(false);
+    }
+  };
 
   const handleImportDriveSource = async (file: DriveFileItem) => {
     if (!activeNotebook) return;
@@ -719,14 +740,44 @@ export function NotebookChatView({
                       </div>
                     )}
 
-                    {googleConnected && driveFiles.length > 0 && (
-                      <div className="space-y-1 pt-1 border-t border-[#E2DBD0]">
-                        <p className="text-[11px] font-medium text-[#5E635C] flex items-center gap-1">
-                          <HardDrive className="w-3 h-3" />
-                          From Google Drive
-                        </p>
-                        <div className="max-h-24 overflow-y-auto space-y-1">
-                          {driveFiles.slice(0, 8).map((df) => (
+                    {googleConnected && (
+                      <div className="space-y-1.5 pt-1 border-t border-[#E2DBD0]">
+                        <div className="flex items-center justify-between">
+                          <p className="text-[11px] font-medium text-[#5E635C] flex items-center gap-1">
+                            <HardDrive className="w-3 h-3" />
+                            From Google Drive
+                          </p>
+                          {nbDriveResults !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNbDriveQuery('');
+                                setNbDriveResults(null);
+                              }}
+                              className="text-[10px] text-[#2D4A3E] hover:underline"
+                            >
+                              Recent
+                            </button>
+                          )}
+                        </div>
+                        <form onSubmit={(e) => void handleSearchNbDrive(e)} className="flex gap-1">
+                          <input
+                            type="text"
+                            value={nbDriveQuery}
+                            onChange={(e) => setNbDriveQuery(e.target.value)}
+                            placeholder="Search Drive..."
+                            className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-[#FFFDF9] border border-[#E2DBD0] rounded focus:outline-none focus:border-[#2D4A3E]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={searchingNbDrive}
+                            className="px-2 py-1 text-[11px] font-medium text-[#FFFDF9] bg-[#2D4A3E] rounded disabled:opacity-50"
+                          >
+                            {searchingNbDrive ? '...' : 'Go'}
+                          </button>
+                        </form>
+                        <div className="max-h-28 overflow-y-auto space-y-1">
+                          {(nbDriveResults ?? driveFiles).slice(0, 15).map((df) => (
                             <button
                               key={df.id}
                               type="button"

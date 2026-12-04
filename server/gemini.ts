@@ -1,5 +1,7 @@
 import express, { type Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { extractText } from 'unpdf';
+import mammoth from 'mammoth';
 import { requireFirebaseAuth, type AuthenticatedRequest } from './security.ts';
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -299,9 +301,10 @@ ${sourceBlock}`;
       }
 
       const cleanTitle = filename.replace(/\.[^/.]+$/, '').slice(0, 180) || 'Imported Note';
-
-      // Fast path for plain text / markdown / csv / json
+      const buffer = Buffer.from(base64Data, 'base64');
       const lowerName = filename.toLowerCase();
+
+      // 1. Fast path for plain text / markdown / csv / json / html
       if (
         mimeType?.startsWith('text/') ||
         lowerName.endsWith('.md') ||
@@ -309,14 +312,47 @@ ${sourceBlock}`;
         lowerName.endsWith('.csv') ||
         lowerName.endsWith('.json')
       ) {
-        const text = Buffer.from(base64Data, 'base64').toString('utf8').slice(0, 48000);
-        res.json({ title: cleanTitle, content: text });
+        res.json({ title: cleanTitle, content: buffer.toString('utf8').slice(0, 48000), method: 'fast-text' });
         return;
       }
 
+      // 2. Fast deterministic DOCX extraction via mammoth (~20-50ms)
+      if (
+        lowerName.endsWith('.docx') ||
+        mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      ) {
+        try {
+          const result = await mammoth.extractRawText({ buffer });
+          const text = (result.value || '').trim();
+          if (text.length > 0) {
+            res.json({ title: cleanTitle, content: text.slice(0, 48000), method: 'fast-docx' });
+            return;
+          }
+        } catch (err) {
+          console.warn('[Notes Extract] mammoth fallback:', err);
+        }
+      }
+
+      // 3. Fast deterministic PDF text extraction via unpdf (~20-80ms); falls back to Gemini OCR for scanned PDFs
+      if (lowerName.endsWith('.pdf') || mimeType === 'application/pdf') {
+        try {
+          const { text } = await extractText(new Uint8Array(buffer), { mergePages: true });
+          const cleaned = (typeof text === 'string' ? text : '').trim();
+          if (cleaned.length >= 25) {
+            res.json({ title: cleanTitle, content: cleaned.slice(0, 48000), method: 'fast-pdf' });
+            return;
+          }
+        } catch (err) {
+          console.warn('[Notes Extract] unpdf fallback to Gemini OCR:', err);
+        }
+      }
+
+      // 4. Fallback: Gemini multimodal extraction (for scanned PDFs, images, or complex documents)
       const ai = getGeminiClient();
       if (!ai) {
-        res.status(503).json({ error: 'Gemini API key is required to extract PDF/document files.' });
+        res.status(503).json({
+          error: 'Could not extract selectable text locally, and Gemini API key is not configured for OCR.',
+        });
         return;
       }
 

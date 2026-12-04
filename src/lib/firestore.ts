@@ -9,6 +9,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -720,39 +721,61 @@ export async function deleteLifeLesson(uid: string, lessonId: string): Promise<v
 }
 
 // --- Notes CRUD ---
-export async function createNote(
-  uid: string,
-  input: {
-    title: string;
-    content?: string;
-    collection?: NoteCollection;
-    linkedCourseId?: string;
-    linkedGoalId?: string;
-    linkedLessonId?: string;
-    driveAttachments?: DriveAttachment[];
-  }
-): Promise<string> {
+export interface CreateNoteInput {
+  title: string;
+  content?: string;
+  collection?: NoteCollection;
+  linkedCourseId?: string;
+  linkedGoalId?: string;
+  linkedLessonId?: string;
+  driveAttachments?: DriveAttachment[];
+}
+
+function buildNotePayload(uid: string, input: CreateNoteInput) {
+  return stripUndefined({
+    ownerId: uid,
+    title: (input.title.trim() || 'Untitled Note').slice(0, LIMITS.NOTE_TITLE_MAX),
+    content: (input.content || '').slice(0, LIMITS.NOTE_CONTENT_MAX),
+    collection: input.collection || 'Course Notes',
+    linkedCourseId: input.linkedCourseId || undefined,
+    linkedGoalId: input.linkedGoalId || undefined,
+    linkedLessonId: input.linkedLessonId || undefined,
+    driveAttachments: (input.driveAttachments || []).slice(0, LIMITS.MAX_DRIVE_ATTACHMENTS),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function createNote(uid: string, input: CreateNoteInput): Promise<string> {
   const id = makeSafeId('note');
   const path = `users/${uid}/notes/${id}`;
   try {
-    await setDoc(
-      doc(db, 'users', uid, 'notes', id),
-      stripUndefined({
-        ownerId: uid,
-        title: (input.title.trim() || 'Untitled Note').slice(0, LIMITS.NOTE_TITLE_MAX),
-        content: (input.content || '').slice(0, LIMITS.NOTE_CONTENT_MAX),
-        collection: input.collection || 'Course Notes',
-        linkedCourseId: input.linkedCourseId || undefined,
-        linkedGoalId: input.linkedGoalId || undefined,
-        linkedLessonId: input.linkedLessonId || undefined,
-        driveAttachments: (input.driveAttachments || []).slice(0, LIMITS.MAX_DRIVE_ATTACHMENTS),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
+    await setDoc(doc(db, 'users', uid, 'notes', id), buildNotePayload(uid, input));
     return id;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function createNotesBatch(uid: string, inputs: CreateNoteInput[]): Promise<string[]> {
+  if (inputs.length === 0) return [];
+  const createdIds: string[] = [];
+  const CHUNK_SIZE = 450; // Safe margin under Firestore's 500-operation writeBatch limit
+
+  try {
+    for (let i = 0; i < inputs.length; i += CHUNK_SIZE) {
+      const chunk = inputs.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const input of chunk) {
+        const id = makeSafeId('note');
+        createdIds.push(id);
+        batch.set(doc(db, 'users', uid, 'notes', id), buildNotePayload(uid, input));
+      }
+      await batch.commit();
+    }
+    return createdIds;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${uid}/notes`);
   }
 }
 

@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { auth, getGoogleAccessToken } from './firebase';
 import type {
+  DriveFileItem,
   EmailSyncRunResponse,
   FlashcardItem,
   IntegrationsFeedResponse,
@@ -387,6 +388,48 @@ export async function syncNotebookDocToDrive(params: {
   return data;
 }
 
+async function parseJsonSafe<T>(res: Response, fallbackError: string): Promise<T> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    const text = await res.text().catch(() => '');
+    if (text.trimStart().startsWith('<')) {
+      throw new Error(
+        `${fallbackError} (Server returned HTML instead of JSON — restart "npm run dev" so the new backend route is loaded.)`
+      );
+    }
+    throw new Error(fallbackError);
+  }
+  const data = (await res.json()) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || fallbackError);
+  }
+  return data;
+}
+
+export async function searchDriveFiles(query: string): Promise<DriveFileItem[]> {
+  const headers = await buildAuthHeaders();
+  const params = new URLSearchParams();
+  if (query.trim()) params.set('q', query.trim());
+  const res = await fetch(`/api/google/drive/search?${params.toString()}`, {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  const data = await parseJsonSafe<{ files?: DriveFileItem[] }>(res, 'Could not search Google Drive');
+  return data.files || [];
+}
+
+export async function listDriveFolderFiles(folderId: string): Promise<DriveFileItem[]> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch(`/api/google/drive/folder/${encodeURIComponent(folderId)}/files`, {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  const data = await parseJsonSafe<{ files?: DriveFileItem[] }>(res, 'Could not list Drive folder');
+  return data.files || [];
+}
+
 export async function exportDriveDocContent(
   fileId: string
 ): Promise<{ id: string; title: string; content: string }> {
@@ -396,7 +439,8 @@ export async function exportDriveDocContent(
     headers,
     credentials: 'include',
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Could not import doc from Google Drive');
-  return data as { id: string; title: string; content: string };
+  return parseJsonSafe<{ id: string; title: string; content: string }>(
+    res,
+    'Could not import doc from Google Drive'
+  );
 }
