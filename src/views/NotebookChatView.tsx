@@ -48,6 +48,8 @@ import {
 } from '../lib/api';
 import { ARANYA_EASE, ARANYA_SPRING } from '../components/MotionPrimitives';
 import { RichMarkdown } from '../components/RichMarkdown';
+import { SutraSynthesisLoom } from '../components/dynamics/SutraSynthesisLoom';
+import { FlashcardStage3D } from '../components/dynamics/FlashcardStage3D';
 
 const IMAGE_MODE_META: Record<
   ImageGenerationMode,
@@ -146,7 +148,6 @@ export function NotebookChatView({
   const [nbImageMode, setNbImageMode] = useState<ImageGenerationMode>('auto');
   const [nbBusy, setNbBusy] = useState(false);
   const [studioGenerating, setStudioGenerating] = useState<string | null>(null);
-  const [flippedCardMap, setFlippedCardMap] = useState<Record<string, boolean>>({});
   const [syncingDriveNb, setSyncingDriveNb] = useState(false);
   const [syncedDriveUrl, setSyncedDriveUrl] = useState<string | null>(null);
   const [importingDriveSrcId, setImportingDriveSrcId] = useState<string | null>(null);
@@ -654,6 +655,34 @@ export function NotebookChatView({
           </button>
         </div>
       </div>
+
+      {/* Interactive Sutra Source-Grounding Loom & Live Workspace Context Conduit */}
+      <SutraSynthesisLoom
+        mode={studioMode}
+        showDevanagari={showDevanagari}
+        notebook={activeNotebook}
+        isNotebookSynthesizing={nbBusy || Boolean(studioGenerating)}
+        onToggleSource={(srcId) => void handleToggleSource(srcId)}
+        onSetAllSources={(next) => {
+          if (activeNotebook) void onUpdateNotebookSources(activeNotebook.id, next);
+        }}
+        onOpenAddSource={() => setShowAddSource(true)}
+        includeWorkspaceContext={activeChat?.includeWorkspaceContext ?? true}
+        isChatSynthesizing={chatBusy}
+        counts={{
+          sankalpas: sankalpaIds.length,
+          openTasks: tasks.filter((t) => t.status === 'todo').length,
+          activeGoals: goals.filter((g) => g.status === 'active').length,
+          courses: courses.length,
+          triage: externalTriage.length,
+        }}
+        onToggleWorkspaceContext={
+          activeChat
+            ? () => void onToggleChatContext(activeChat.id, !activeChat.includeWorkspaceContext)
+            : undefined
+        }
+        onQuickDomainPrompt={(prompt) => void handleSendChat(prompt)}
+      />
 
       {/* MODE 1: GEMINI GROUNDED RESEARCH NOTEBOOKS */}
       {studioMode === 'notebook' && (
@@ -1177,34 +1206,7 @@ export function NotebookChatView({
                     </div>
 
                     {art.kind === 'flashcards' && art.flashcards ? (
-                      <div className="space-y-2">
-                        {art.flashcards.map((fc, idx) => {
-                          const key = `${art.id}-${idx}`;
-                          const flipped = Boolean(flippedCardMap[key]);
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              onClick={() =>
-                                setFlippedCardMap((prev) => ({ ...prev, [key]: !prev[key] }))
-                              }
-                              className="w-full text-left p-3 bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg space-y-1 transition-colors hover:border-[#2D4A3E]"
-                            >
-                              <p className="text-[10px] uppercase tracking-wider text-[#A84B2F] font-medium">
-                                {flipped ? 'Answer' : `Card ${idx + 1} · Click to reveal`}
-                              </p>
-                              <div className="text-xs text-[#1E221F] leading-relaxed">
-                                <RichMarkdown compact>{flipped ? fc.back : fc.front}</RichMarkdown>
-                              </div>
-                              {flipped && fc.sourceRef && (
-                                <p className="text-[10px] text-[#5E635C]">
-                                  Source: {fc.sourceRef}
-                                </p>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
+                      <FlashcardStage3D cards={art.flashcards} />
                     ) : (
                       <div className="max-h-80 overflow-y-auto">
                         <RichMarkdown className="text-xs text-[#1E221F]">

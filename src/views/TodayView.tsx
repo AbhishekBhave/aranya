@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   Calendar,
   Check,
@@ -33,13 +34,24 @@ import type {
   TaskItem,
   UserProfile,
 } from '../types/aranya';
-import { AnimatePresence } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { getTodayKey, UPANISHADIC_REFLECTIONS } from '../lib/firestore';
+import {
+  formatShortDateKey,
+  getTaskBoardDayKey,
+  isTaskOverdue,
+  normalizeDateKey,
+  parseLocalDateKey,
+} from '../lib/taskRollover';
 import { BinduMark, LotusDivider } from '../components/SacredMotifs';
+import { ARANYA_EASE } from '../components/MotionPrimitives';
 import { TaskEditModal } from '../components/TaskEditModal';
+import { CanopyEntranceOverlay, TodayCanopySanctuaryBar } from '../components/dynamics/CanopyThreshold';
+import { SolarDayArc } from '../components/dynamics/SolarDayArc';
 
 interface TodayViewProps {
   profile: UserProfile | null;
+  todayKey?: string;
   todayLog?: DailyLog;
   tasks: TaskItem[];
   focusBlocks: FocusBlock[];
@@ -96,6 +108,7 @@ type TaskSourceFilter = 'all' | 'personal' | 'google-tasks' | 'microsoft-todo' |
 
 export function TodayView({
   profile,
+  todayKey: todayKeyProp,
   todayLog,
   tasks,
   focusBlocks,
@@ -130,7 +143,7 @@ export function TodayView({
   onReleaseTriage,
   onOpenSandhya,
 }: TodayViewProps) {
-  const todayKey = getTodayKey();
+  const todayKey = todayKeyProp || getTodayKey();
   const showDevanagari = profile?.showDevanagari ?? true;
   const bannerCollapsed = profile?.morningBannerCollapsed ?? false;
 
@@ -142,14 +155,19 @@ export function TodayView({
   const [blockStart, setBlockStart] = useState('09:30');
   const [blockDuration, setBlockDuration] = useState(90);
   const [editingTask, setEditingTask] = useState<TaskItem | null>(null);
+  const [canopyVeilActive, setCanopyVeilActive] = useState(false);
+  const [replayCanopyCount, setReplayCanopyCount] = useState(0);
+  const taskQueueRef = useRef<HTMLElement | null>(null);
+  const blockInputRef = useRef<HTMLInputElement | null>(null);
 
   const formattedDate = useMemo(() => {
-    return new Date().toLocaleDateString('en-US', {
+    const d = parseLocalDateKey(todayKey) ?? new Date();
+    return d.toLocaleDateString('en-US', {
       weekday: 'long',
       month: 'long',
       day: 'numeric',
     });
-  }, []);
+  }, [todayKey]);
 
   // Select today's morning reflection: prioritize pinned/due Life Lessons, fallback to Upanishadic wisdom
   const morningReflection = useMemo(() => {
@@ -219,8 +237,18 @@ export function TodayView({
   const personalTodayTasks = useMemo(
     () =>
       tasks
-        .filter((t) => t.horizon === 'today' || t.dueDate === todayKey || sankalpaIds.includes(t.id))
-        .sort((a, b) => (a.status === b.status ? 0 : a.status === 'todo' ? -1 : 1)),
+        .filter(
+          (t) =>
+            t.horizon === 'today' ||
+            getTaskBoardDayKey(t, todayKey) === todayKey ||
+            sankalpaIds.includes(t.id)
+        )
+        .sort((a, b) => {
+          const aOverdue = isTaskOverdue(a, todayKey) ? 0 : 1;
+          const bOverdue = isTaskOverdue(b, todayKey) ? 0 : 1;
+          if (aOverdue !== bOverdue) return aOverdue - bOverdue;
+          return a.status === b.status ? 0 : a.status === 'todo' ? -1 : 1;
+        }),
     [tasks, todayKey, sankalpaIds]
   );
 
@@ -286,6 +314,16 @@ export function TodayView({
 
   return (
     <div className="space-y-8 pb-12">
+      {/* Once-per-session Parting Sacred Peepal & Banyan Canopy Entrance */}
+      <CanopyEntranceOverlay
+        variant="home"
+        reflectionTitle={morningReflection.title}
+        reflectionLabel={morningReflection.label}
+        sankalpaDoneCount={sankalpaTasks.filter((t) => t.status === 'done').length}
+        sankalpaTotalCount={Math.max(sankalpaTasks.length, 3)}
+        forceReplayCounter={replayCanopyCount}
+      />
+
       {/* Header Row */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
@@ -327,6 +365,22 @@ export function TodayView({
           </button>
         </div>
       </div>
+
+      {/* Docked Canopy Threshold Bar + Sanctuary Veil Shutter + 3 Sankalpa Stem Buds */}
+      <TodayCanopySanctuaryBar
+        sankalpaTasks={sankalpaTasks}
+        veilActive={canopyVeilActive}
+        showDevanagari={showDevanagari}
+        onToggleVeil={() => setCanopyVeilActive((v) => !v)}
+        onReplayEntrance={() => setReplayCanopyCount((c) => c + 1)}
+        onFocusSankalpa={onStartQuickFocusForTask}
+        onScrollToTasks={() => {
+          if (canopyVeilActive) setCanopyVeilActive(false);
+          window.setTimeout(() => {
+            taskQueueRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 80);
+        }}
+      />
 
       {/* Collapsible Morning Orientation Banner */}
       <section className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-5 md:p-6 space-y-4">
@@ -484,8 +538,17 @@ export function TodayView({
         </div>
       </section>
 
-      {/* Main Two-Column Cockpit */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+      {/* Main Two-Column Cockpit (tucked away when Canopy Sanctuary Veil is drawn) */}
+      <AnimatePresence initial={false}>
+      {!canopyVeilActive && (
+      <motion.div
+        key="today-cockpit"
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, y: 10 }}
+        transition={{ duration: 0.26, ease: ARANYA_EASE }}
+        className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
+      >
         {/* Left Column: Unified Schedule & Deep Work Blocks */}
         <section className="lg:col-span-5 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-5">
           <div className="flex items-center justify-between gap-2">
@@ -505,12 +568,25 @@ export function TodayView({
             </button>
           </div>
 
+          {/* Interactive Surya-Patha Solar Day-Arc & Clearing Finder */}
+          <SolarDayArc
+            focusBlocks={todayFocusBlocks}
+            timelineEvents={todayTimelineEvents}
+            onSelectClearing={(startHHMM, suggestedMins) => {
+              setBlockStart(startHHMM);
+              setBlockDuration(suggestedMins);
+              setShowBlockForm(true);
+              window.setTimeout(() => blockInputRef.current?.focus(), 60);
+            }}
+          />
+
           {showBlockForm && (
             <form
               onSubmit={handleBlockSubmit}
               className="p-4 bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg space-y-3"
             >
               <input
+                ref={blockInputRef}
                 type="text"
                 required
                 value={blockTitle}
@@ -679,7 +755,7 @@ export function TodayView({
         {/* Right Column: Unified Task Queue + Neti Neti Triage */}
         <div className="lg:col-span-7 space-y-6">
           {/* Unified Task Queue */}
-          <section className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-5">
+          <section ref={taskQueueRef} className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h2 className="font-editorial text-xl font-medium">Unified Task Queue</h2>
@@ -774,19 +850,37 @@ export function TodayView({
                           className="min-w-0 text-left group/title"
                         >
                           <p
-                            className={`text-sm transition-colors ${
+                            className={`text-sm flex items-center gap-1.5 transition-colors ${
                               task.status === 'done'
                                 ? 'line-through text-[#5E635C]'
-                                : 'text-[#1E221F] group-hover/title:text-[#2D4A3E]'
+                                : isTaskOverdue(task, todayKey)
+                                  ? 'text-[#7F1D1D] font-medium'
+                                  : 'text-[#1E221F] group-hover/title:text-[#2D4A3E]'
                             }`}
                           >
-                            {task.title}
+                            {isTaskOverdue(task, todayKey) && (
+                              <AlertTriangle
+                                className="w-3.5 h-3.5 text-[#DC2626] shrink-0"
+                                aria-label="Overdue assignment"
+                              />
+                            )}
+                            <span className="truncate">{task.title}</span>
                           </p>
-                          <p className="text-xs text-[#5E635C] tabular-nums-mono">
-                            {task.pillar}
-                            {task.externalRef ? ` · ${formatSourceLabel(task.externalRef.source)}` : ' · Personal'}
-                            {task.dueDate ? ` · Due ${task.dueDate}` : ''}
-                            {task.focusMinutesLogged > 0 ? ` · ${task.focusMinutesLogged}m` : ''}
+                          <p className="text-xs text-[#5E635C] tabular-nums-mono flex flex-wrap items-center gap-1">
+                            <span>
+                              {task.pillar}
+                              {task.externalRef ? ` · ${formatSourceLabel(task.externalRef.source)}` : ' · Personal'}
+                              {task.dueDate && !isTaskOverdue(task, todayKey) ? ` · Due ${task.dueDate}` : ''}
+                              {task.focusMinutesLogged > 0 ? ` · ${task.focusMinutesLogged}m` : ''}
+                            </span>
+                            {isTaskOverdue(task, todayKey) && (
+                              <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-[#FEE2E2] text-[#B91C1C] font-medium text-[11px]">
+                                Overdue
+                                {normalizeDateKey(task.dueDate)
+                                  ? ` · Due ${formatShortDateKey(normalizeDateKey(task.dueDate)!)}`
+                                  : ''}
+                              </span>
+                            )}
                           </p>
                         </button>
                       </div>
@@ -989,7 +1083,9 @@ export function TodayView({
             )}
           </section>
         </div>
-      </div>
+      </motion.div>
+      )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {editingTask && (

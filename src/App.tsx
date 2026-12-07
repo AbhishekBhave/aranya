@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { User } from 'firebase/auth';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
@@ -44,6 +44,7 @@ import {
   getTodayKey,
   makeSafeId,
   reviewLifeLesson,
+  runDailyTaskRollover,
   saveImportedEvents,
   saveSandhyaReflection,
   subscribeAiChats,
@@ -78,6 +79,7 @@ import {
   updateTaskDetails,
   updateTaskSchedule,
 } from './lib/firestore';
+import { getMsUntilNextLocalMidnight } from './lib/taskRollover';
 import {
   createGoogleCalendarEvent,
   pushEventToOutlookCalendarWebhook,
@@ -110,6 +112,7 @@ import type {
 } from './types/aranya';
 import { BinduMark, GoogleLogoSvg, LotusDivider } from './components/SacredMotifs';
 import { ARANYA_SPRING, PageTransition } from './components/MotionPrimitives';
+import { CanopyEntranceOverlay } from './components/dynamics/CanopyThreshold';
 import { EkagrataFocusMode } from './components/EkagrataFocusMode';
 import { SandhyaModal } from './components/SandhyaModal';
 import { QuickAddModal } from './components/QuickAddModal';
@@ -161,6 +164,9 @@ export default function App() {
   // Firestore Real-Time State
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [tasksLoaded, setTasksLoaded] = useState(false);
+  const [todayKey, setTodayKey] = useState<string>(() => getTodayKey());
+  const rolloverInFlightRef = useRef(false);
   const [focusBlocks, setFocusBlocks] = useState<FocusBlock[]>([]);
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [courses, setCourses] = useState<CourseItem[]>([]);
@@ -199,6 +205,7 @@ export default function App() {
         setProfileReady(false);
         setProfile(null);
         setTasks([]);
+        setTasksLoaded(false);
         setFocusBlocks([]);
         setGoals([]);
         setCourses([]);
@@ -222,7 +229,10 @@ export default function App() {
     const uid = user.uid;
     const unsubs = [
       subscribeProfile(uid, setProfile),
-      subscribeTasks(uid, setTasks),
+      subscribeTasks(uid, (items) => {
+        setTasks(items);
+        setTasksLoaded(true);
+      }),
       subscribeFocusBlocks(uid, setFocusBlocks),
       subscribeGoals(uid, setGoals),
       subscribeCourses(uid, setCourses),
@@ -338,7 +348,83 @@ export default function App() {
     }
   };
 
-  const todayKey = getTodayKey();
+  // Reactive local midnight (12:00 AM) clock so Weekly Board & rollover sync automatically
+  useEffect(() => {
+    let midnightTimer: number | null = null;
+
+    const syncDateKey = () => {
+      const nextKey = getTodayKey();
+      setTodayKey((prev) => (prev === nextKey ? prev : nextKey));
+    };
+
+    const scheduleNextMidnight = () => {
+      if (midnightTimer !== null) {
+        window.clearTimeout(midnightTimer);
+      }
+      midnightTimer = window.setTimeout(() => {
+        syncDateKey();
+        scheduleNextMidnight();
+      }, getMsUntilNextLocalMidnight());
+    };
+
+    scheduleNextMidnight();
+
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        syncDateKey();
+        scheduleNextMidnight();
+      }
+    };
+    const fallbackInterval = window.setInterval(syncDateKey, 60_000);
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
+
+    return () => {
+      if (midnightTimer !== null) window.clearTimeout(midnightTimer);
+      window.clearInterval(fallbackInterval);
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+    };
+  }, []);
+
+  // Firestore Daily Rollover: clear completed past-due tasks & roll overdue tasks forward to today
+  useEffect(() => {
+    if (!user || !profileReady || !tasksLoaded) return;
+    if (rolloverInFlightRef.current) return;
+
+    let cancelled = false;
+    rolloverInFlightRef.current = true;
+
+    void runDailyTaskRollover(user.uid, tasks, todayKey, profile?.sankalpaIds)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.deletedCount > 0 || res.rolledOverCount > 0) {
+          const parts: string[] = [];
+          if (res.deletedCount > 0) {
+            parts.push(
+              `cleared ${res.deletedCount} completed task${res.deletedCount === 1 ? '' : 's'}`
+            );
+          }
+          if (res.rolledOverCount > 0) {
+            parts.push(
+              `moved ${res.rolledOverCount} overdue task${res.rolledOverCount === 1 ? '' : 's'} to today`
+            );
+          }
+          showToast(`Daily sync: ${parts.join(' · ')}.`, 'default');
+        }
+      })
+      .catch((err) => {
+        console.error('Daily task rollover failed:', err);
+      })
+      .finally(() => {
+        rolloverInFlightRef.current = false;
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, profileReady, tasksLoaded, tasks, todayKey, profile?.sankalpaIds, showToast]);
+
   const todayLog = useMemo(
     () => dailyLogs.find((d) => d.dateKey === todayKey),
     [dailyLogs, todayKey]
@@ -684,7 +770,9 @@ export default function App() {
   // --- Calm Scholarly Sign-In Screen ---
   if (!user) {
     return (
+      <MotionConfig reducedMotion="user">
       <div className="min-h-screen bg-[#F7F4EC] text-[#1E221F] flex flex-col justify-between p-6 md:p-12">
+        <CanopyEntranceOverlay variant="signin" />
         <header className="max-w-5xl w-full mx-auto flex items-center justify-between">
           <span className="font-editorial text-xl font-medium tracking-tight text-[#1E221F]">
             Aranya
@@ -754,6 +842,7 @@ export default function App() {
           Private by design · Per-user encrypted cloud workspace
         </footer>
       </div>
+      </MotionConfig>
     );
   }
 
@@ -938,6 +1027,7 @@ export default function App() {
             <PageTransition key="today">
             <TodayView
               profile={profile}
+              todayKey={todayKey}
               todayLog={todayLog}
               tasks={tasks}
               focusBlocks={focusBlocks}
@@ -1024,6 +1114,7 @@ export default function App() {
             <PageTransition key="planning">
             <PlanningView
               showDevanagari={showDevanagari}
+              todayKey={todayKey}
               tasks={tasks}
               focusBlocks={focusBlocks}
               goals={goals}
@@ -1174,6 +1265,116 @@ export default function App() {
               onDeleteNote={async (noteId) => {
                 await deleteNote(user.uid, noteId);
                 showToast('Note deleted.');
+              }}
+              onLogCourseStudyMinutes={async (courseId, mins) => {
+                const course = courses.find((c) => c.id === courseId);
+                if (!course) return;
+                await updateCourseStudyMinutes(
+                  user.uid,
+                  course.id,
+                  course.studyMinutesLogged + mins
+                );
+                showToast(
+                  `Logged ${mins}m active-recall study to ${course.code || course.title}.`,
+                  'success'
+                );
+              }}
+              onPromoteActionToTask={async ({ title, note }) => {
+                const linkedCourse = courses.find((c) => c.id === note.linkedCourseId);
+                const linkedGoal = goals.find((g) => g.id === note.linkedGoalId);
+                const inferredPillar: LifePillar =
+                  linkedCourse?.pillar ||
+                  linkedGoal?.pillar ||
+                  (note.collection === 'Ventures & Work' || note.collection === 'Meetings'
+                    ? 'Karma'
+                    : note.collection === 'Operating Principles'
+                      ? 'Atman'
+                      : 'Vidya');
+                await createTask(user.uid, {
+                  title,
+                  horizon: 'today',
+                  pillar: inferredPillar,
+                  courseId: note.linkedCourseId || undefined,
+                  goalId: note.linkedGoalId || undefined,
+                  notes: `Harvested from Note: ${note.title}`,
+                });
+                showToast(`Promoted "${title.slice(0, 44)}" to Today.`, 'success');
+              }}
+              onDistillToLesson={async ({ insight, note }) => {
+                const firstPhrase = insight
+                  .replace(/^>[ \t]*/gm, '')
+                  .replace(/\*\*/g, '')
+                  .split(/[.!?\n]/)[0]
+                  ?.trim();
+                const lessonTitle =
+                  (firstPhrase && firstPhrase.length >= 6 ? firstPhrase : note.title).slice(0, 140);
+                const inferredPillar: LifePillar =
+                  note.collection === 'Operating Principles' || note.collection === 'Essays & Drafts'
+                    ? 'Atman'
+                    : note.collection === 'Course Notes'
+                      ? 'Vidya'
+                      : 'Karma';
+                const lessonId = await createLifeLesson(user.uid, {
+                  title: lessonTitle,
+                  insight,
+                  context: `Distilled from Note · ${note.title}`,
+                  pillar: inferredPillar,
+                  revisitIntervalDays: 30,
+                });
+                await updateNote(user.uid, note.id, { linkedLessonId: lessonId });
+                showToast('Distilled selection into Viveka Life Lessons.', 'success');
+              }}
+              onOpenNoteInNotebook={async (note, liveTitle, liveContent) => {
+                const resolvedTitle = liveTitle.trim() || note.title;
+                const resolvedContent = liveContent || note.content || '(Empty note)';
+                const existing = notebooks.find(
+                  (nb) =>
+                    nb.sources.some((s) => s.refId === note.id) ||
+                    (Boolean(note.linkedCourseId) && nb.linkedCourseId === note.linkedCourseId)
+                );
+                if (existing) {
+                  const hasNoteSrc = existing.sources.some((s) => s.refId === note.id);
+                  const nextSources = hasNoteSrc
+                    ? existing.sources.map((s) =>
+                        s.refId === note.id
+                          ? { ...s, title: resolvedTitle, content: resolvedContent, enabled: true }
+                          : s
+                      )
+                    : [
+                        ...existing.sources,
+                        {
+                          id: makeSafeId('src'),
+                          kind: 'note' as const,
+                          refId: note.id,
+                          title: resolvedTitle,
+                          content: resolvedContent,
+                          enabled: true,
+                        },
+                      ];
+                  await updateNotebookSources(user.uid, existing.id, nextSources);
+                  setSelectedNotebookId(existing.id);
+                  setActiveNav('notebook');
+                  showToast(`Synced "${resolvedTitle}" into Gemini Notebook.`, 'success');
+                  return;
+                }
+                const nbId = await createNotebook(user.uid, {
+                  title: resolvedTitle,
+                  pillar: note.collection === 'Course Notes' ? 'Vidya' : 'Karma',
+                  linkedCourseId: note.linkedCourseId || undefined,
+                  sources: [
+                    {
+                      id: makeSafeId('src'),
+                      kind: 'note',
+                      refId: note.id,
+                      title: resolvedTitle,
+                      content: resolvedContent,
+                      enabled: true,
+                    },
+                  ],
+                });
+                setSelectedNotebookId(nbId);
+                setActiveNav('notebook');
+                showToast('Opened grounded Gemini Notebook for this note.', 'success');
               }}
             />
             </PageTransition>

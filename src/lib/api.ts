@@ -465,3 +465,82 @@ export async function exportDriveDocContent(
     'Could not import doc from Google Drive'
   );
 }
+
+// --- Active Recall Study Session API Helpers ---
+export interface StudyFlashcardDto {
+  front: string;
+  back: string;
+  topic: string;
+  sourceRef?: string;
+}
+
+export interface StudyExamQuestionDto {
+  kind: 'mcq' | 'short-answer';
+  topic: string;
+  prompt: string;
+  options?: string[];
+  correctOptionIndex?: number;
+  modelAnswer: string;
+  sourceRef?: string;
+}
+
+export async function generateStudySessionMaterial(params: {
+  mode: 'flashcards' | 'exam';
+  sources: { title: string; content: string }[];
+  count?: number;
+}): Promise<{ cards?: StudyFlashcardDto[]; questions?: StudyExamQuestionDto[] }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/notes/study/generate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+    credentials: 'include',
+  });
+  return parseJsonSafe<{ cards?: StudyFlashcardDto[]; questions?: StudyExamQuestionDto[] }>(
+    res,
+    'Could not generate active recall study material'
+  );
+}
+
+export interface BlurtEvaluationDto {
+  scorePct: number;
+  recalledWell: string[];
+  missedConcepts: { concept: string; detail: string }[];
+  misconceptions: string[];
+}
+
+export interface FeynmanEvaluationDto {
+  clarityScore: number;
+  whatLanded: string[];
+  stumblesOrJargon: string[];
+  followUpQuestion: string;
+  simplerFraming: string;
+}
+
+export interface ConceptMapEvaluationDto {
+  completenessPct: number;
+  accurateLinks: string[];
+  missingNodes: string[];
+  missingConnections: { from: string; to: string; relation: string }[];
+}
+
+export interface ExamShortAnswerGradeDto {
+  id: string;
+  scorePct: number;
+  feedback: string;
+}
+
+export async function evaluateStudyAttempt<T>(params: {
+  mode: 'blurt' | 'feynman' | 'concept-map' | 'exam-grade';
+  sources: { title: string; content: string }[];
+  payload: Record<string, unknown>;
+}): Promise<T> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/notes/study/evaluate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+    credentials: 'include',
+  });
+  return parseJsonSafe<T>(res, 'Could not evaluate active recall attempt');
+}

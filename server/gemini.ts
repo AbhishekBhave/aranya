@@ -599,5 +599,283 @@ ${content.slice(0, 48000)}`,
     }
   );
 
+  // --- Active Recall Study Session: Generate Practice Exams, Self-Tests & Spaced Flashcards ---
+  router.post(
+    '/api/notes/study/generate',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
+        return;
+      }
+
+      const { mode, sources, count } = req.body as {
+        mode?: 'flashcards' | 'exam';
+        sources?: { title: string; content: string }[];
+        count?: number;
+      };
+
+      const activeSources = (sources || []).filter((s) => s.content?.trim()).slice(0, 12);
+      if (activeSources.length === 0) {
+        res.status(400).json({ error: 'Add content to your note before generating study material.' });
+        return;
+      }
+
+      const sourceBlock = activeSources
+        .map(
+          (s, idx) =>
+            `=== NOTE ${idx + 1}: ${s.title} ===\n${s.content.slice(0, 8000)}`
+        )
+        .join('\n\n');
+
+      try {
+        if (mode === 'flashcards') {
+          const targetCount = Math.max(6, Math.min(16, count || 10));
+          const response = await ai.models.generateContent({
+            model: GEMINI_TEXT_MODEL,
+            contents: `Generate ${targetCount} high-rigor active-recall flashcards strictly grounded in these notes. Mix conceptual 'why' questions, code/algorithm representation invariants, time-complexity bounds, and key formulas. Format any math in clean ASCII LaTeX ($...$ or $$...$$) and code identifiers in backticks.\n\n${sourceBlock}`,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  cards: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        front: { type: Type.STRING, description: 'Clear active-recall question or prompt' },
+                        back: { type: Type.STRING, description: 'Concise, rigorous answer grounded in the notes' },
+                        topic: { type: Type.STRING, description: 'Short section or concept tag (max 32 chars)' },
+                        sourceRef: { type: Type.STRING, description: 'Note title referenced' },
+                      },
+                      required: ['front', 'back', 'topic'],
+                    },
+                  },
+                },
+                required: ['cards'],
+              },
+            },
+          });
+
+          const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+            cards?: { front: string; back: string; topic?: string; sourceRef?: string }[];
+          };
+          res.json({ cards: parsed.cards || [] });
+          return;
+        }
+
+        // Default: 'exam' (Mixed Multiple-Choice + Open-Ended Practice Questions)
+        const targetCount = Math.max(4, Math.min(12, count || 7));
+        const response = await ai.models.generateContent({
+          model: GEMINI_TEXT_MODEL,
+          contents: `Create a rigorous ${targetCount}-question university-level Active Recall Practice Exam grounded strictly in these notes. Include roughly half multiple-choice questions (with 4 plausible options testing subtle conceptual distinctions, complexity, or invariants) and half open-ended short-answer/problem-solving questions. Format math in LaTeX ($...$ / $$...$$) and code identifiers in backticks.\n\n${sourceBlock}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      kind: { type: Type.STRING, description: 'Either "mcq" or "short-answer"' },
+                      topic: { type: Type.STRING, description: 'Concept or section tested' },
+                      prompt: { type: Type.STRING, description: 'The exam question prompt' },
+                      options: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description: 'Exactly 4 answer choices when kind is "mcq"; empty array for "short-answer"',
+                      },
+                      correctOptionIndex: {
+                        type: Type.INTEGER,
+                        description: '0-based index of the correct option for "mcq" (0..3), or -1 for "short-answer"',
+                      },
+                      modelAnswer: {
+                        type: Type.STRING,
+                        description: 'Complete explanation and rubric solution grounded in the notes',
+                      },
+                      sourceRef: { type: Type.STRING, description: 'Note title referenced' },
+                    },
+                    required: ['kind', 'topic', 'prompt', 'modelAnswer'],
+                  },
+                },
+              },
+              required: ['questions'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+          questions?: unknown[];
+        };
+        res.json({ questions: parsed.questions || [] });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to generate study material';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
+  // --- Active Recall Study Session: Evaluate Blurts, Feynman Explanations, Concept Maps & Exams ---
+  router.post(
+    '/api/notes/study/evaluate',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
+        return;
+      }
+
+      const { mode, sources, payload } = req.body as {
+        mode?: 'blurt' | 'feynman' | 'concept-map' | 'exam-grade';
+        sources?: { title: string; content: string }[];
+        payload?: Record<string, unknown>;
+      };
+
+      const activeSources = (sources || []).filter((s) => s.content?.trim()).slice(0, 10);
+      const sourceBlock = activeSources
+        .map((s, idx) => `=== SOURCE ${idx + 1}: ${s.title} ===\n${s.content.slice(0, 7000)}`)
+        .join('\n\n');
+
+      try {
+        if (mode === 'blurt') {
+          const blurtText = String(payload?.blurtText || '').slice(0, 8000);
+          const sectionTitle = String(payload?.sectionTitle || 'Full Note').slice(0, 140);
+          const response = await ai.models.generateContent({
+            model: GEMINI_TEXT_MODEL,
+            contents: `Evaluate the student's closed-book "Blurt" memory dump for section "${sectionTitle}" strictly against the Source Notes below. Identify what they recalled accurately, what important concepts/formulas/invariants they omitted (so they can add them in red/terracotta ink), and any factual misconceptions.\n\nSTUDENT BLURT:\n${blurtText}\n\nSOURCE NOTES:\n${sourceBlock}`,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  scorePct: { type: Type.INTEGER, description: '0 to 100 recall completeness score' },
+                  recalledWell: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  missedConcepts: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        concept: { type: Type.STRING, description: 'Short name of missed concept, method, or formula' },
+                        detail: { type: Type.STRING, description: '1-sentence reminder from the notes' },
+                      },
+                      required: ['concept', 'detail'],
+                    },
+                  },
+                  misconceptions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['scorePct', 'recalledWell', 'missedConcepts', 'misconceptions'],
+              },
+            },
+          });
+          res.json(JSON.parse((response.text ?? '{}').trim()));
+          return;
+        }
+
+        if (mode === 'feynman') {
+          const topic = String(payload?.topic || 'Core Topic').slice(0, 160);
+          const explanation = String(payload?.explanation || '').slice(0, 6000);
+          const response = await ai.models.generateContent({
+            model: GEMINI_TEXT_MODEL,
+            contents: `Act as a curious university peer listening to the student teach "${topic}" out loud using the Feynman Technique. Compare their plain-language explanation against the Source Notes below. Point out what landed clearly, where they stumbled or hid behind unexplained jargon/assumptions, and ask ONE sharp follow-up question a student would ask to test their blind spot.\n\nSTUDENT EXPLANATION:\n${explanation}\n\nSOURCE NOTES:\n${sourceBlock}`,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  clarityScore: { type: Type.INTEGER, description: '0 to 100 plain-language clarity & accuracy score' },
+                  whatLanded: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  stumblesOrJargon: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  followUpQuestion: { type: Type.STRING, description: 'One pointed peer question probing their weakest spot' },
+                  simplerFraming: { type: Type.STRING, description: '2-sentence model Feynman analogy or crisp framing' },
+                },
+                required: ['clarityScore', 'whatLanded', 'stumblesOrJargon', 'followUpQuestion', 'simplerFraming'],
+              },
+            },
+          });
+          res.json(JSON.parse((response.text ?? '{}').trim()));
+          return;
+        }
+
+        if (mode === 'concept-map') {
+          const nodes = JSON.stringify(payload?.nodes || []).slice(0, 4000);
+          const edges = JSON.stringify(payload?.edges || []).slice(0, 4000);
+          const response = await ai.models.generateContent({
+            model: GEMINI_TEXT_MODEL,
+            contents: `Evaluate the student's memory-drawn Concept Map (nodes and directed relationship edges) strictly against the Source Notes below. Identify accurate links, important missing concept nodes, and missing or misremembered relationships.\n\nSTUDENT NODES: ${nodes}\nSTUDENT EDGES: ${edges}\n\nSOURCE NOTES:\n${sourceBlock}`,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  completenessPct: { type: Type.INTEGER },
+                  accurateLinks: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  missingNodes: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'Up to 6 key concept node labels missing from their map' },
+                  missingConnections: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        from: { type: Type.STRING },
+                        to: { type: Type.STRING },
+                        relation: { type: Type.STRING, description: 'Short verb phrase e.g. "buckets into" or "runs in O(1)"' },
+                      },
+                      required: ['from', 'to', 'relation'],
+                    },
+                  },
+                },
+                required: ['completenessPct', 'accurateLinks', 'missingNodes', 'missingConnections'],
+              },
+            },
+          });
+          res.json(JSON.parse((response.text ?? '{}').trim()));
+          return;
+        }
+
+        // 'exam-grade': Grade short-answer exam responses
+        const submissions = JSON.stringify(payload?.submissions || []).slice(0, 8000);
+        const response = await ai.models.generateContent({
+          model: GEMINI_TEXT_MODEL,
+          contents: `Grade each short-answer exam submission from 0 to 100 based on technical accuracy against the model answer and Source Notes. Give concise 1-2 sentence feedback explaining any lost points.\n\nSUBMISSIONS:\n${submissions}\n\nSOURCE NOTES:\n${sourceBlock}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                grades: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      scorePct: { type: Type.INTEGER },
+                      feedback: { type: Type.STRING },
+                    },
+                    required: ['id', 'scorePct', 'feedback'],
+                  },
+                },
+              },
+              required: ['grades'],
+            },
+          },
+        });
+        res.json(JSON.parse((response.text ?? '{}').trim()));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Study evaluation failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
   return router;
 }

@@ -13,6 +13,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { planDailyTaskRollover } from './taskRollover';
 import {
   LIMITS,
   type AiChatThread,
@@ -399,6 +400,92 @@ export async function deleteTask(uid: string, taskId: string): Promise<void> {
     await deleteDoc(doc(db, 'users', uid, 'tasks', taskId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export interface DailyTaskRolloverResult {
+  deletedCount: number;
+  rolledOverCount: number;
+}
+
+/**
+ * Runs the midnight (12:00 AM) Firestore task rollover for a user:
+ * - Deletes tasks marked 'done' whose effective due/scheduled day is before todayKey
+ * - Moves incomplete overdue tasks to todayKey (horizon = 'today', scheduledDay = todayKey)
+ *   while preserving their original dueDate so overdue warnings render accurately
+ * - Cleans any deleted task IDs out of profile.sankalpaIds
+ */
+export async function runDailyTaskRollover(
+  uid: string,
+  tasks: TaskItem[],
+  todayKey = getTodayKey(),
+  sankalpaIds?: string[]
+): Promise<DailyTaskRolloverResult> {
+  const plan = planDailyTaskRollover(tasks, todayKey);
+  if (plan.toDelete.length === 0 && plan.toRollOver.length === 0) {
+    return { deletedCount: 0, rolledOverCount: 0 };
+  }
+
+  type BatchOp =
+    | { kind: 'delete'; taskId: string }
+    | { kind: 'rollover'; taskId: string; horizon: 'today'; scheduledDay: string; dueDate: string }
+    | { kind: 'cleanSankalpas'; nextSankalpaIds: string[] };
+
+  const ops: BatchOp[] = [];
+  const deletedIdSet = new Set<string>();
+
+  for (const item of plan.toDelete) {
+    deletedIdSet.add(item.taskId);
+    ops.push({ kind: 'delete', taskId: item.taskId });
+  }
+
+  for (const item of plan.toRollOver) {
+    ops.push({
+      kind: 'rollover',
+      taskId: item.taskId,
+      horizon: item.horizon,
+      scheduledDay: item.scheduledDay,
+      dueDate: item.dueDate,
+    });
+  }
+
+  if (sankalpaIds && sankalpaIds.length > 0 && deletedIdSet.size > 0) {
+    const nextSankalpaIds = sankalpaIds.filter((id) => !deletedIdSet.has(id));
+    if (nextSankalpaIds.length !== sankalpaIds.length) {
+      ops.push({ kind: 'cleanSankalpas', nextSankalpaIds });
+    }
+  }
+
+  const CHUNK_SIZE = 450; // Safe margin under Firestore's 500-operation writeBatch limit
+  try {
+    for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+      const chunk = ops.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        if (op.kind === 'delete') {
+          batch.delete(doc(db, 'users', uid, 'tasks', op.taskId));
+        } else if (op.kind === 'rollover') {
+          batch.update(doc(db, 'users', uid, 'tasks', op.taskId), {
+            horizon: op.horizon,
+            scheduledDay: op.scheduledDay.slice(0, 20),
+            dueDate: op.dueDate.slice(0, 40),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (op.kind === 'cleanSankalpas') {
+          batch.update(doc(db, 'users', uid), {
+            sankalpaIds: op.nextSankalpaIds.slice(0, LIMITS.MAX_SANKALPAS),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    }
+    return {
+      deletedCount: plan.toDelete.length,
+      rolledOverCount: plan.toRollOver.length,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/tasks`);
   }
 }
 

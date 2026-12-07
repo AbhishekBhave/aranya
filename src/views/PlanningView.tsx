@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, GripVertical, Play, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, GripVertical, Play, Plus, Trash2 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   LIFE_PILLARS,
@@ -12,10 +12,20 @@ import {
   type TaskItem,
 } from '../types/aranya';
 import { addDaysDateKey, getTodayKey, makeSafeId } from '../lib/firestore';
+import {
+  formatShortDateKey,
+  getTaskBoardDayKey,
+  getTaskOverdueDays,
+  isTaskOverdue,
+  normalizeDateKey,
+  parseLocalDateKey,
+} from '../lib/taskRollover';
 import { TaskEditModal } from '../components/TaskEditModal';
+import { computeEventDurationMins, DrishtiCompass } from '../components/dynamics/DrishtiCompass';
 
 interface PlanningViewProps {
   showDevanagari: boolean;
+  todayKey?: string;
   tasks: TaskItem[];
   focusBlocks: FocusBlock[];
   goals: GoalItem[];
@@ -63,6 +73,7 @@ type HorizonTab = 'weekly' | 'quarterly' | 'yearly';
 
 export function PlanningView({
   showDevanagari,
+  todayKey: todayKeyProp,
   tasks,
   focusBlocks,
   goals,
@@ -90,10 +101,14 @@ export function PlanningView({
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
   const [dragOverDayKey, setDragOverDayKey] = useState<string | null>(null);
   const [editingTask, setEditingTask] = useState<TaskItem | null>(null);
+  const [highlightedGoalId, setHighlightedGoalId] = useState<string | null>(null);
+  const [focusedDayKey, setFocusedDayKey] = useState<string | null>(null);
 
-  // Rolling 7 days for Weekly Board
+  const activeTodayKey = todayKeyProp || getTodayKey();
+
+  // Rolling 7 days for Weekly Board (re-syncs automatically at 12:00 AM)
   const weekDays = useMemo(() => {
-    const today = new Date();
+    const today = parseLocalDateKey(activeTodayKey) ?? new Date();
     return Array.from({ length: 7 }, (_, i) => {
       const d = new Date(today);
       d.setDate(today.getDate() + i);
@@ -102,10 +117,15 @@ export function PlanningView({
         key,
         weekday: d.toLocaleDateString('en-US', { weekday: 'short' }),
         dayNum: d.getDate(),
-        isToday: key === getTodayKey(),
+        isToday: key === activeTodayKey,
       };
     });
-  }, []);
+  }, [activeTodayKey]);
+
+  const overdueTaskCount = useMemo(
+    () => tasks.filter((t) => isTaskOverdue(t, activeTodayKey)).length,
+    [tasks, activeTodayKey]
+  );
 
   const quarterlyGoals = useMemo(
     () =>
@@ -217,6 +237,36 @@ export function PlanningView({
         </div>
       </div>
 
+      {/* Interactive Concentric Tree-Ring Horizon & Pillar Astrolabe */}
+      <DrishtiCompass
+        tab={tab}
+        selectedPillar={selectedPillar}
+        highlightedGoalId={highlightedGoalId}
+        showDevanagari={showDevanagari}
+        weekDays={weekDays}
+        tasks={tasks}
+        focusBlocks={focusBlocks}
+        goals={goals}
+        externalEvents={externalEvents}
+        onSelectTab={setTab}
+        onSelectPillar={setSelectedPillar}
+        onHighlightGoal={setHighlightedGoalId}
+        onFocusDayKey={(dayKey) => {
+          setFocusedDayKey(dayKey);
+          window.setTimeout(() => {
+            setFocusedDayKey((cur) => (cur === dayKey ? null : cur));
+          }, 2200);
+        }}
+        onSeedObjectiveForPillar={(pillar) => {
+          setNewPillar(pillar);
+          if (tab === 'weekly') setTab('quarterly');
+          setShowNewGoal(true);
+        }}
+        onLinkTaskToGoal={(taskId, goalId) => {
+          void onUpdateTask(taskId, { goalId });
+        }}
+      />
+
       {/* Inline New Goal Composer */}
       {showNewGoal && tab !== 'weekly' && (
         <form
@@ -314,17 +364,28 @@ export function PlanningView({
       {/* TAB 1: Weekly Rolling 7-Day Capacity Board */}
       {tab === 'weekly' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between text-xs text-[#5E635C]">
-            <span>Drag any task across days to update its due date · Click a task to edit details</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#5E635C]">
+            <span>
+              Drag any task across days to update its due date · Click a task to edit details · Completed tasks clear at 12:00 AM the next day
+            </span>
+            {overdueTaskCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#FDF2F2] border border-[#E8B4B4] text-[#B03A3A] font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                {overdueTaskCount} overdue {overdueTaskCount === 1 ? 'assignment' : 'assignments'} moved to today
+              </span>
+            )}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
             {weekDays.map((day) => {
-              const dayTasks = tasks.filter(
-                (t) =>
-                  t.scheduledDay === day.key ||
-                  t.dueDate === day.key ||
-                  (day.isToday && t.horizon === 'today' && !t.scheduledDay && !t.dueDate)
-              );
+              const dayTasks = tasks
+                .filter((t) => getTaskBoardDayKey(t, activeTodayKey) === day.key)
+                .sort((a, b) => {
+                  const aOverdue = isTaskOverdue(a, activeTodayKey) ? 0 : 1;
+                  const bOverdue = isTaskOverdue(b, activeTodayKey) ? 0 : 1;
+                  if (aOverdue !== bOverdue) return aOverdue - bOverdue;
+                  if (a.status !== b.status) return a.status === 'todo' ? -1 : 1;
+                  return 0;
+                });
               const dayBlocks = focusBlocks.filter(
                 (b) => b.dateKey === day.key && b.status !== 'cancelled'
               );
@@ -332,7 +393,12 @@ export function PlanningView({
                 (e) => e.startIso.slice(0, 10) === day.key
               );
               const plannedMins = dayBlocks.reduce((acc, b) => acc + b.durationMins, 0);
+              const eventMins = dayEvents.reduce((acc, ev) => acc + computeEventDurationMins(ev), 0);
+              const totalDayMins = plannedMins + eventMins;
+              const sapPct = Math.min(100, Math.round((totalDayMins / 360) * 100));
+              const overCapacity = totalDayMins > 360;
               const isDropTarget = dragOverDayKey === day.key;
+              const isFocusedDay = focusedDayKey === day.key;
 
               return (
                 <div
@@ -356,24 +422,46 @@ export function PlanningView({
                       void onScheduleTaskDay(droppedId, day.key);
                     }
                   }}
-                  className={`bg-[#FFFDF9] border rounded-xl p-4 flex flex-col gap-3 min-h-[280px] transition-all duration-150 ${
+                  className={`bg-[#FFFDF9] border rounded-xl p-4 flex flex-col gap-3 min-h-[280px] transition-colors duration-150 ${
                     isDropTarget
-                      ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/25 bg-[#E5EFE9]/35 scale-[1.01]'
-                      : day.isToday
-                        ? 'border-[#2D4A3E]'
-                        : 'border-[#E2DBD0]'
+                      ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/25 bg-[#E5EFE9]/35'
+                      : isFocusedDay
+                        ? 'border-[#A84B2F] ring-2 ring-[#A84B2F]/25 bg-[#F6E9E4]/25'
+                        : day.isToday
+                          ? 'border-[#2D4A3E]'
+                          : 'border-[#E2DBD0]'
                   }`}
                 >
-                  <div className="flex items-baseline justify-between border-b border-[#EFEAE0] pb-2">
-                    <div>
-                      <p className="text-xs text-[#5E635C]">{day.weekday}</p>
-                      <p className="text-lg font-medium tabular-nums-mono text-[#1E221F]">
-                        {day.dayNum}
-                      </p>
+                  <div className="space-y-2 border-b border-[#EFEAE0] pb-2.5">
+                    <div className="flex items-baseline justify-between">
+                      <div>
+                        <p className="text-xs text-[#5E635C]">{day.weekday}</p>
+                        <p className="text-lg font-medium tabular-nums-mono text-[#1E221F]">
+                          {day.dayNum}
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[11px] tabular-nums-mono font-medium ${
+                          overCapacity ? 'text-[#A84B2F]' : 'text-[#5E635C]'
+                        }`}
+                        title="Scheduled Focus Blocks + Timed Calendar Events vs. 6.0h sustainable daily budget"
+                      >
+                        {Math.round((totalDayMins / 60) * 10) / 10}h / 6h
+                      </span>
                     </div>
-                    <span className="text-xs tabular-nums-mono text-[#5E635C]">
-                      {Math.round((plannedMins / 60) * 10) / 10}h
-                    </span>
+                    {/* Botanical Sap Capacity Gauge */}
+                    <div className="h-1.5 bg-[#EFEAE0] rounded-full overflow-hidden">
+                      <div
+                        style={{ width: `${sapPct}%` }}
+                        className={`h-full rounded-full transition-[width] duration-300 ${
+                          overCapacity
+                            ? 'bg-[#A84B2F]'
+                            : sapPct >= 75
+                              ? 'bg-[#C2851E]'
+                              : 'bg-[#2D4A3E]'
+                        }`}
+                      />
+                    </div>
                   </div>
 
                   <div className="space-y-2 flex-1">
@@ -398,7 +486,13 @@ export function PlanningView({
                       </div>
                     ))}
 
-                    {dayTasks.map((t) => (
+                    {dayTasks.map((t) => {
+                      const isGoalMatch = Boolean(highlightedGoalId && t.goalId === highlightedGoalId);
+                      const isPillarDimmed = selectedPillar !== 'All' && t.pillar !== selectedPillar;
+                      const overdue = isTaskOverdue(t, activeTodayKey);
+                      const overdueDays = overdue ? getTaskOverdueDays(t, activeTodayKey) : 0;
+                      const originDueKey = normalizeDateKey(t.dueDate) || normalizeDateKey(t.scheduledDay);
+                      return (
                       <div
                         key={t.id}
                         draggable
@@ -411,11 +505,15 @@ export function PlanningView({
                           setDraggedTaskId(null);
                           setDragOverDayKey(null);
                         }}
-                        className={`group flex items-start gap-1.5 p-1.5 rounded-lg border transition-all cursor-grab active:cursor-grabbing ${
+                        className={`group flex items-start gap-1.5 p-1.5 rounded-lg border transition-colors cursor-grab active:cursor-grabbing ${
                           draggedTaskId === t.id
                             ? 'opacity-45 border-dashed border-[#2D4A3E] bg-[#F7F4EC]'
-                            : 'border-transparent hover:border-[#E2DBD0] hover:bg-[#F7F4EC]'
-                        }`}
+                            : overdue
+                              ? 'border-[#E5A9A9] bg-[#FDF2F2]/85 hover:border-[#C53030]/60'
+                              : isGoalMatch
+                                ? 'border-[#A84B2F] bg-[#F6E9E4]/65 ring-1 ring-[#A84B2F]/25'
+                                : 'border-transparent hover:border-[#E2DBD0] hover:bg-[#F7F4EC]'
+                        } ${isPillarDimmed && !isGoalMatch ? 'opacity-40' : ''}`}
                       >
                         <button
                           type="button"
@@ -427,7 +525,9 @@ export function PlanningView({
                           className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-colors ${
                             t.status === 'done'
                               ? 'bg-[#2D4A3E] border-[#2D4A3E] text-[#FFFDF9]'
-                              : 'border-[#C5BDB0] hover:border-[#2D4A3E]'
+                              : overdue
+                                ? 'border-[#C53030] hover:bg-[#FEE2E2]'
+                                : 'border-[#C5BDB0] hover:border-[#2D4A3E]'
                           }`}
                         >
                           {t.status === 'done' && <Check className="w-2.5 h-2.5" />}
@@ -438,19 +538,38 @@ export function PlanningView({
                           className="flex-1 text-left text-xs min-w-0"
                         >
                           <span
-                            className={`block leading-snug ${
+                            className={`flex items-start gap-1 leading-snug ${
                               t.status === 'done'
                                 ? 'line-through text-[#5E635C]'
-                                : 'text-[#1E221F] group-hover:text-[#2D4A3E]'
+                                : overdue
+                                  ? 'text-[#7F1D1D] font-medium'
+                                  : 'text-[#1E221F] group-hover:text-[#2D4A3E]'
                             }`}
                           >
-                            {t.title}
+                            {overdue && (
+                              <AlertTriangle
+                                className="w-3.5 h-3.5 text-[#DC2626] shrink-0 mt-0.5"
+                                aria-label="Overdue assignment"
+                              />
+                            )}
+                            <span className="min-w-0 break-words">{t.title}</span>
                           </span>
-                          <span className="text-[10px] text-[#5E635C]">{t.pillar}</span>
+                          <span className="flex flex-wrap items-center gap-1 mt-0.5 text-[10px] text-[#5E635C]">
+                            <span>{t.pillar}</span>
+                            {overdue && (
+                              <span
+                                className="inline-flex items-center px-1.5 py-0.2 rounded bg-[#FEE2E2] text-[#B91C1C] font-medium tabular-nums-mono"
+                                title={`${overdueDays} day${overdueDays === 1 ? '' : 's'} overdue${originDueKey ? ` (originally due ${formatShortDateKey(originDueKey)})` : ''}`}
+                              >
+                                Overdue{originDueKey ? ` · ${formatShortDateKey(originDueKey)}` : ''}
+                              </span>
+                            )}
+                          </span>
                         </button>
                         <GripVertical className="w-3 h-3 text-[#C5BDB0] opacity-0 group-hover:opacity-100 shrink-0 mt-0.5 transition-opacity" />
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -726,7 +845,11 @@ export function PlanningView({
             return (
               <div
                 key={pillar.id}
-                className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 flex flex-col justify-between gap-4"
+                className={`bg-[#FFFDF9] border rounded-xl p-6 flex flex-col justify-between gap-4 transition-colors ${
+                  selectedPillar === pillar.id
+                    ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/20'
+                    : 'border-[#E2DBD0]'
+                }`}
               >
                 <div className="space-y-3">
                   <div className="space-y-1 border-b border-[#EFEAE0] pb-3">

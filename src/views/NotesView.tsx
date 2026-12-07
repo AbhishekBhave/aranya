@@ -2,13 +2,24 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { RichMarkdown } from '../components/RichMarkdown';
 import {
   ArrowUpRight,
+  BookMarked,
+  BookOpenCheck,
+  Columns2,
   Download,
   Eye,
   FolderOpen,
+  GitFork,
+  GraduationCap,
   HardDrive,
+  Layers,
   Link2,
   Loader2,
+  Maximize2,
+  Mic,
+  Minimize2,
+  PanelLeft,
   Pencil,
+  PenLine,
   Plus,
   Search,
   Sparkles,
@@ -16,6 +27,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   NOTE_COLLECTIONS,
   type CourseItem,
@@ -35,6 +47,25 @@ import {
 } from '../lib/api';
 import { runWithConcurrency } from '../lib/concurrency';
 import type { CreateNoteInput } from '../lib/firestore';
+import { ARANYA_EASE, ARANYA_SPRING } from '../components/MotionPrimitives';
+import { ManuscriptSpine, type ParsedHeading } from '../components/dynamics/ManuscriptSpine';
+import { FolioReferencePane } from '../components/dynamics/FolioReferencePane';
+import {
+  detectSlashCommandTrigger,
+  NoteActionHarvester,
+  SLASH_TEMPLATES,
+  SlashCommandRibbon,
+  stampNoteActionsCompleted,
+  type SlashTemplateItem,
+  type SlashTrigger,
+  type UncheckedNoteAction,
+} from '../components/dynamics/NoteActionHarvester';
+import {
+  ActiveRecallSessionModal,
+  type ActiveRecallMethodId,
+} from '../components/dynamics/ActiveRecallSessionModal';
+
+type FolioMode = 'write' | 'split' | 'read';
 
 interface NotesViewProps {
   showDevanagari: boolean;
@@ -66,6 +97,14 @@ interface NotesViewProps {
     >
   ) => Promise<void>;
   onDeleteNote: (noteId: string) => Promise<void>;
+  onLogCourseStudyMinutes?: (courseId: string, minutes: number) => Promise<void>;
+  onPromoteActionToTask: (params: { title: string; note: NoteItem }) => Promise<void>;
+  onDistillToLesson: (params: { insight: string; note: NoteItem }) => Promise<void>;
+  onOpenNoteInNotebook: (
+    note: NoteItem,
+    liveTitle: string,
+    liveContent: string
+  ) => Promise<void>;
 }
 
 export function NotesView({
@@ -80,11 +119,16 @@ export function NotesView({
   onCreateNotesBatch,
   onUpdateNote,
   onDeleteNote,
+  onLogCourseStudyMinutes,
+  onPromoteActionToTask,
+  onDistillToLesson,
+  onOpenNoteInNotebook,
 }: NotesViewProps) {
   const [collectionFilter, setCollectionFilter] = useState<NoteCollection | 'All'>('All');
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(notes[0]?.id || null);
-  const [previewMode, setPreviewMode] = useState(false);
+  const [folioMode, setFolioMode] = useState<FolioMode>('write');
+  const [referenceNoteId, setReferenceNoteId] = useState<string | null>(null);
   const [showDriveDrawer, setShowDriveDrawer] = useState(false);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
   const [uploadingFiles, setUploadingFiles] = useState(false);
@@ -100,7 +144,18 @@ export function NotesView({
   const [batchImportingDrive, setBatchImportingDrive] = useState(false);
   const [driveImportProgress, setDriveImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [formattingMath, setFormattingMath] = useState(false);
+  const [zenMode, setZenMode] = useState(false);
+  const [sidebarHiddenForSplit, setSidebarHiddenForSplit] = useState(false);
+  const [studySession, setStudySession] = useState<{
+    open: boolean;
+    method: ActiveRecallMethodId;
+  }>({ open: false, method: 'blurting' });
+  const [selectedText, setSelectedText] = useState('');
+  const [slashTrigger, setSlashTrigger] = useState<SlashTrigger | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Local editor draft state for instant typing + debounced Firestore sync
   const [draftTitle, setDraftTitle] = useState('');
@@ -124,12 +179,19 @@ export function NotesView({
     [notes, selectedId, filteredNotes]
   );
 
+  const referenceNote = useMemo(() => {
+    if (!referenceNoteId || referenceNoteId === activeNote?.id) return null;
+    return notes.find((n) => n.id === referenceNoteId) || null;
+  }, [notes, referenceNoteId, activeNote?.id]);
+
   // Hydrate draft when switching selected note
   useEffect(() => {
     if (activeNote) {
       setDraftTitle(activeNote.title);
       setDraftContent(activeNote.content);
       setSaveState('saved');
+      setSelectedText('');
+      setSlashTrigger(null);
     }
   }, [activeNote?.id]);
 
@@ -153,7 +215,7 @@ export function NotesView({
       content: '',
     });
     setSelectedId(id);
-    setPreviewMode(false);
+    setFolioMode('write');
   };
 
   const handleFormatNoteEquations = async () => {
@@ -168,7 +230,7 @@ export function NotesView({
         title: draftTitle.trim() || 'Untitled Note',
         content: result.content,
       });
-      setPreviewMode(true);
+      setFolioMode('read');
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Could not format equations in note.');
     } finally {
@@ -244,7 +306,7 @@ export function NotesView({
         const lastId = createdIds[createdIds.length - 1];
         if (lastId) {
           setSelectedId(lastId);
-          setPreviewMode(true);
+          setFolioMode('read');
         }
       }
 
@@ -275,7 +337,7 @@ export function NotesView({
         content: exported.content,
       });
       setSelectedId(id);
-      setPreviewMode(true);
+      setFolioMode('read');
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Could not import Google Drive doc.');
     } finally {
@@ -360,7 +422,7 @@ export function NotesView({
         const lastId = createdIds[createdIds.length - 1];
         if (lastId) {
           setSelectedId(lastId);
-          setPreviewMode(true);
+          setFolioMode('read');
         }
       }
 
@@ -405,6 +467,59 @@ export function NotesView({
     return trimmed ? trimmed.split(/\s+/).length : 0;
   }, [draftContent]);
 
+  const applySlashTemplate = (tpl: SlashTemplateItem) => {
+    if (!activeNote || !slashTrigger) return;
+    const before = draftContent.slice(0, slashTrigger.lineStart);
+    const after = draftContent.slice(slashTrigger.cursorEnd);
+    const nextContent = `${before}${tpl.snippet}${after}`;
+    setDraftContent(nextContent);
+    setSlashTrigger(null);
+    scheduleAutosave(activeNote.id, draftTitle, nextContent);
+
+    const nextCursor =
+      before.length + tpl.snippet.length - (tpl.cursorOffsetFromEnd || 0);
+    window.setTimeout(() => {
+      const ta = editorTextareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(nextCursor, nextCursor);
+      }
+    }, 20);
+  };
+
+  const handleInsertQuoteFromReference = (markdownQuote: string) => {
+    if (!activeNote) return;
+    const ta = editorTextareaRef.current;
+    const insertPos = ta ? ta.selectionStart ?? draftContent.length : draftContent.length;
+    const before = draftContent.slice(0, insertPos);
+    const after = draftContent.slice(insertPos);
+    const nextContent = `${before}${markdownQuote}${after}`;
+    setDraftContent(nextContent);
+    if (folioMode === 'read') {
+      setFolioMode('split');
+    }
+    scheduleAutosave(activeNote.id, draftTitle, nextContent);
+  };
+
+  const handlePromoteLinesToTasks = async (items: UncheckedNoteAction[]) => {
+    if (!activeNote || items.length === 0) return;
+    for (const item of items) {
+      await onPromoteActionToTask({ title: item.text, note: activeNote });
+    }
+    const stamped = stampNoteActionsCompleted(
+      draftContent,
+      items.map((i) => i.lineIndex)
+    );
+    setDraftContent(stamped);
+    if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    setSaveState('saving');
+    await onUpdateNote(activeNote.id, {
+      title: draftTitle.trim() || 'Untitled Note',
+      content: stamped,
+    });
+    setSaveState('saved');
+  };
+
   return (
     <div className="space-y-6 pb-12">
       {/* Header */}
@@ -448,6 +563,42 @@ export function NotesView({
                 ? 'Importing...'
                 : 'Upload Note'}
           </button>
+          {activeNote && (
+            <button
+              type="button"
+              onClick={() => setStudySession({ open: true, method: 'blurting' })}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-lg transition-colors whitespace-nowrap shadow-2xs"
+            >
+              <GraduationCap className="w-3.5 h-3.5" />
+              Full Study Session
+            </button>
+          )}
+          {notes.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (referenceNote) {
+                  setReferenceNoteId(null);
+                  setSidebarHiddenForSplit(false);
+                } else {
+                  const candidate = notes.find((n) => n.id !== activeNote?.id);
+                  if (candidate) {
+                    setReferenceNoteId(candidate.id);
+                    setSidebarHiddenForSplit(true);
+                  }
+                }
+              }}
+              title="Open a second note side-by-side across the full 12-column folio desk"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                referenceNote
+                  ? 'bg-[#F6E9E4] border-[#A84B2F] text-[#A84B2F]'
+                  : 'bg-[#FFFDF9] border-[#E2DBD0] text-[#1E221F] hover:bg-[#EFEAE0]'
+              }`}
+            >
+              <BookMarked className="w-3.5 h-3.5" />
+              {referenceNote ? 'Close Split Reference' : 'Split Reference Folio'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowDriveDrawer((s) => !s)}
@@ -480,27 +631,95 @@ export function NotesView({
         </div>
       )}
 
+      {/* Prominent Full-Screen Active Recall Study Session Launcher */}
+      {activeNote && !zenMode && (
+        <section className="bg-gradient-to-r from-[#EFEAE0]/90 via-[#FFFDF9] to-[#EFEAE0]/85 border border-[#E2DBD0] rounded-2xl p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4 shadow-[0_2px_12px_rgba(30,34,31,0.03)]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#A84B2F]">
+              <GraduationCap className="w-4 h-4" />
+              <span>Abhyasa Active Recall Studio · Full-Screen Study Session</span>
+            </div>
+            <p className="text-xs text-[#5E635C]">
+              Expand <strong className="text-[#1E221F]">{draftTitle || activeNote.title}</strong> (plus sibling course notes) into a dedicated full-screen retrieval arena:
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { id: 'blurting', label: 'Blurting', icon: PenLine },
+                { id: 'practice-exam', label: 'Mock Exam', icon: BookOpenCheck },
+                { id: 'flashcards', label: 'Spaced Flashcards', icon: Layers },
+                { id: 'feynman', label: 'Feynman Teach', icon: Mic },
+                { id: 'concept-map', label: 'Memory Map', icon: GitFork },
+              ] as {
+                id: ActiveRecallMethodId;
+                label: string;
+                icon: React.ComponentType<{ className?: string }>;
+              }[]
+            ).map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setStudySession({ open: true, method: item.id })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1E221F] bg-[#FFFDF9] border border-[#E2DBD0] hover:border-[#2D4A3E] hover:bg-[#E5EFE9]/55 rounded-xl transition-colors whitespace-nowrap"
+                >
+                  <Icon className="w-3.5 h-3.5 text-[#2D4A3E]" />
+                  {item.label}
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => setStudySession({ open: true, method: 'blurting' })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl transition-colors whitespace-nowrap"
+            >
+              Launch Study Session →
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* Collection Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        {(['All', ...NOTE_COLLECTIONS] as (NoteCollection | 'All')[]).map((col) => (
+      {!zenMode && (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(['All', ...NOTE_COLLECTIONS] as (NoteCollection | 'All')[]).map((col) => (
+            <button
+              key={col}
+              type="button"
+              onClick={() => setCollectionFilter(col)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                collectionFilter === col
+                  ? 'bg-[#2D4A3E] text-[#FFFDF9]'
+                  : 'bg-[#EFEAE0] text-[#5E635C] hover:text-[#1E221F]'
+              }`}
+            >
+              {col}
+            </button>
+          ))}
+        </div>
+
+        {(referenceNote || sidebarHiddenForSplit) && (
           <button
-            key={col}
             type="button"
-            onClick={() => setCollectionFilter(col)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
-              collectionFilter === col
-                ? 'bg-[#2D4A3E] text-[#FFFDF9]'
-                : 'bg-[#EFEAE0] text-[#5E635C] hover:text-[#1E221F]'
-            }`}
+            onClick={() => setSidebarHiddenForSplit((h) => !h)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#5E635C] hover:text-[#1E221F] bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg"
           >
-            {col}
+            <PanelLeft className="w-3.5 h-3.5" />
+            {sidebarHiddenForSplit ? 'Show Note Index' : 'Full-Width Folio'}
           </button>
-        ))}
+        )}
       </div>
+      )}
 
       {/* Two-Pane Writing Workspace (+ optional Google Drive Reference Drawer) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Note Index (also accepts drag-and-drop file uploads) */}
+        {/* Left Note Index (tucks away automatically in Split Reference Folio so both leaves span full width) */}
+        {!zenMode && !sidebarHiddenForSplit && (
         <aside
           onDragOver={(e) => {
             e.preventDefault();
@@ -516,7 +735,9 @@ export function NotesView({
             setDragOverUpload(false);
             void handleUploadFiles(e.dataTransfer.files);
           }}
-          className={`lg:col-span-4 bg-[#FFFDF9] border rounded-xl p-4 space-y-3 transition-colors ${
+          className={`${
+            referenceNote ? 'lg:col-span-3' : 'lg:col-span-4'
+          } bg-[#FFFDF9] border rounded-xl p-4 space-y-3 transition-colors ${
             dragOverUpload ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/20 bg-[#E5EFE9]/30' : 'border-[#E2DBD0]'
           }`}
         >
@@ -534,26 +755,63 @@ export function NotesView({
           <div className="divide-y divide-[#EFEAE0] max-h-[560px] overflow-y-auto">
             {filteredNotes.map((n) => {
               const selected = activeNote?.id === n.id;
+              const isPinnedRef = referenceNote?.id === n.id;
               return (
-                <button
+                <div
                   key={n.id}
-                  type="button"
-                  onClick={() => setSelectedId(n.id)}
-                  className={`w-full text-left p-3 rounded-lg transition-colors ${
-                    selected ? 'bg-[#E5EFE9]/75' : 'hover:bg-[#F7F4EC]'
+                  className={`group flex items-start justify-between gap-2 p-3 rounded-lg transition-colors ${
+                    selected
+                      ? 'bg-[#E5EFE9]/75'
+                      : isPinnedRef
+                        ? 'bg-[#F6E9E4]/60'
+                        : 'hover:bg-[#F7F4EC]'
                   }`}
                 >
-                  <p className="text-sm font-medium text-[#1E221F] truncate">{n.title}</p>
-                  <p className="text-xs text-[#5E635C] mt-0.5 truncate">
-                    {n.collection}
-                    {n.driveAttachments.length > 0
-                      ? ` · ${n.driveAttachments.length} Drive doc`
-                      : ''}
-                  </p>
-                  {n.content && (
-                    <p className="text-xs text-[#5E635C]/85 mt-1 line-clamp-2">{n.content}</p>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(n.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <p className="text-sm font-medium text-[#1E221F] truncate">{n.title}</p>
+                    <p className="text-xs text-[#5E635C] mt-0.5 truncate">
+                      {n.collection}
+                      {isPinnedRef ? ' · Reference Leaf' : ''}
+                      {n.driveAttachments.length > 0
+                        ? ` · ${n.driveAttachments.length} Drive doc`
+                        : ''}
+                    </p>
+                    {n.content && (
+                      <p className="text-xs text-[#5E635C]/85 mt-1 line-clamp-2">{n.content}</p>
+                    )}
+                  </button>
+
+                  {!selected && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isPinnedRef) {
+                          setReferenceNoteId(null);
+                          setSidebarHiddenForSplit(false);
+                        } else {
+                          setReferenceNoteId(n.id);
+                          setSidebarHiddenForSplit(true);
+                        }
+                      }}
+                      title={
+                        isPinnedRef
+                          ? 'Unpin from Reference Leaf'
+                          : 'Open side-by-side across full 12-column Reference Folio'
+                      }
+                      className={`p-1.5 rounded-md transition-opacity shrink-0 ${
+                        isPinnedRef
+                          ? 'text-[#A84B2F] bg-[#FFFDF9] opacity-100'
+                          : 'text-[#5E635C] hover:text-[#A84B2F] hover:bg-[#FFFDF9] opacity-0 group-hover:opacity-100 focus:opacity-100'
+                      }`}
+                    >
+                      <BookMarked className="w-3.5 h-3.5" />
+                    </button>
                   )}
-                </button>
+                </div>
               );
             })}
             {filteredNotes.length === 0 && (
@@ -564,12 +822,27 @@ export function NotesView({
             )}
           </div>
         </aside>
+        )}
 
-        {/* Main Writing Canvas */}
+        {/* Main Writing Folio Desk (supports Facing Reference Leaf + Active Draft across full 12 columns) */}
         <section
           className={`${
-            showDriveDrawer ? 'lg:col-span-5' : 'lg:col-span-8'
-          } bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 md:p-8 space-y-5 min-h-[600px] flex flex-col`}
+            zenMode
+              ? referenceNote || folioMode === 'split'
+                ? 'lg:col-span-12 max-w-6xl mx-auto w-full shadow-[0_12px_40px_rgba(30,34,31,0.06)]'
+                : 'lg:col-span-12 max-w-4xl mx-auto w-full shadow-[0_12px_40px_rgba(30,34,31,0.06)]'
+              : sidebarHiddenForSplit
+                ? showDriveDrawer
+                  ? 'lg:col-span-9'
+                  : 'lg:col-span-12'
+                : showDriveDrawer
+                  ? referenceNote
+                    ? 'lg:col-span-6'
+                    : 'lg:col-span-5'
+                  : referenceNote
+                    ? 'lg:col-span-9'
+                    : 'lg:col-span-8'
+          } bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 md:p-8 space-y-5 min-h-[600px] flex flex-col transition-shadow`}
         >
           {!activeNote ? (
             <div className="flex-1 flex flex-col items-center justify-center text-center space-y-3 py-16">
@@ -655,7 +928,7 @@ export function NotesView({
                   </select>
                 </div>
 
-                <div className="flex items-center gap-2 text-xs text-[#5E635C]">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[#5E635C]">
                   <span className="tabular-nums-mono">
                     {saveState === 'saving' ? 'Saving...' : 'Saved'} · {wordCount} words
                   </span>
@@ -673,18 +946,67 @@ export function NotesView({
                     )}
                     {formattingMath ? 'Formatting...' : 'Format Math'}
                   </button>
+
+                  {/* 3-Mode Scholar's Folio Mode Switcher + Full-Screen Study Session Trigger */}
+                  <div className="inline-flex items-center gap-0.5 p-0.5 bg-[#EFEAE0] rounded-lg">
+                    {(
+                      [
+                        { id: 'write', label: 'Write', icon: Pencil },
+                        { id: 'split', label: 'Split Math', icon: Columns2 },
+                        { id: 'read', label: 'Read', icon: Eye },
+                      ] as { id: FolioMode; label: string; icon: React.ComponentType<{ className?: string }> }[]
+                    ).map((m) => {
+                      const Icon = m.icon;
+                      const active = folioMode === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setFolioMode(m.id)}
+                          className={`relative inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                            active ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
+                          }`}
+                        >
+                          {active && (
+                            <motion.span
+                              layoutId="notes-folio-mode-pill"
+                              transition={ARANYA_SPRING}
+                              className="absolute inset-0 bg-[#FFFDF9] rounded-md shadow-2xs"
+                            />
+                          )}
+                          <Icon className="w-3 h-3 relative z-10" />
+                          <span className="relative z-10">{m.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   <button
                     type="button"
-                    onClick={() => setPreviewMode((p) => !p)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#EFEAE0] hover:bg-[#E2DBD0] text-[#1E221F] rounded-md whitespace-nowrap"
+                    onClick={() => setStudySession({ open: true, method: 'blurting' })}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-md whitespace-nowrap transition-colors"
                   >
-                    {previewMode ? (
+                    <GraduationCap className="w-3 h-3" />
+                    Study Sesh
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setZenMode((z) => !z)}
+                    title={zenMode ? 'Exit Zen Manuscript Sheet' : 'Zen Manuscript Sheet (hide sidebars)'}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md whitespace-nowrap transition-colors ${
+                      zenMode
+                        ? 'bg-[#2D4A3E] text-[#FFFDF9]'
+                        : 'bg-[#EFEAE0] hover:bg-[#E2DBD0] text-[#1E221F]'
+                    }`}
+                  >
+                    {zenMode ? (
                       <>
-                        <Pencil className="w-3 h-3" /> Edit
+                        <Minimize2 className="w-3 h-3" /> Exit Zen
                       </>
                     ) : (
                       <>
-                        <Eye className="w-3 h-3" /> Preview
+                        <Maximize2 className="w-3 h-3" /> Zen Sheet
                       </>
                     )}
                   </button>
@@ -742,23 +1064,185 @@ export function NotesView({
                 </div>
               )}
 
-              {/* Markdown Canvas (65–72ch comfortable reading measure) */}
-              <div className="flex-1 max-w-[70ch]">
-                {previewMode ? (
-                  <RichMarkdown className="text-sm text-[#1E221F]">
-                    {draftContent || '*No content yet.*'}
-                  </RichMarkdown>
-                ) : (
-                  <textarea
-                    value={draftContent}
-                    onChange={(e) => {
-                      setDraftContent(e.target.value);
-                      scheduleAutosave(activeNote.id, draftTitle, e.target.value);
-                    }}
-                    placeholder="Write in clean Markdown..."
-                    className="w-full h-full min-h-[420px] resize-y bg-transparent text-[15px] leading-relaxed text-[#1E221F] focus:outline-none"
-                  />
-                )}
+              {/* Live Ink-to-Action Harvester & Selection Quill */}
+              <NoteActionHarvester
+                content={draftContent}
+                selectedText={selectedText}
+                hasContent={Boolean(draftContent.trim() || draftTitle.trim())}
+                onClearSelection={() => {
+                  setSelectedText('');
+                  window.getSelection()?.removeAllRanges();
+                }}
+                onPromoteTodoLine={(act) => handlePromoteLinesToTasks([act])}
+                onPromoteAllTodos={(acts) => handlePromoteLinesToTasks(acts)}
+                onPromoteSelectionToTask={(text) =>
+                  onPromoteActionToTask({ title: text, note: activeNote })
+                }
+                onDistillSelectionToLesson={(insight) =>
+                  onDistillToLesson({ insight, note: activeNote })
+                }
+                onOpenInNotebook={() =>
+                  onOpenNoteInNotebook(activeNote, draftTitle, draftContent)
+                }
+              />
+
+              {/* Stitch-Bound Scholar's Folio Canvas (Optional Pinned Reference Leaf + Active Note Leaf) */}
+              <div
+                className={`flex-1 grid grid-cols-1 ${
+                  referenceNote ? 'lg:grid-cols-2 gap-6' : ''
+                } items-stretch`}
+              >
+                <AnimatePresence initial={false}>
+                  {referenceNote && (
+                    <FolioReferencePane
+                      key={referenceNote.id}
+                      notes={notes}
+                      referenceNote={referenceNote}
+                      activeNoteId={activeNote.id}
+                      onChangeReferenceId={setReferenceNoteId}
+                      onCloseReference={() => {
+                        setReferenceNoteId(null);
+                        setSidebarHiddenForSplit(false);
+                      }}
+                      onQuoteSelection={handleInsertQuoteFromReference}
+                    />
+                  )}
+                </AnimatePresence>
+
+                <motion.div
+                  key={activeNote.id}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.24, ease: ARANYA_EASE }}
+                  className="flex-1 flex flex-col gap-3 min-w-0"
+                >
+                  {/* Inline `/` Manuscript Command Ribbon */}
+                  <AnimatePresence initial={false}>
+                    {slashTrigger && (folioMode === 'write' || folioMode === 'split') && (
+                      <SlashCommandRibbon
+                        query={slashTrigger.query}
+                        selectedIndex={slashIndex}
+                        onSelectTemplate={applySlashTemplate}
+                      />
+                    )}
+                  </AnimatePresence>
+
+                  <div className="flex-1 flex items-stretch justify-between gap-4 min-w-0">
+                    <div
+                      ref={previewContainerRef}
+                      onMouseUp={() => {
+                        if (folioMode === 'write') return;
+                        const sel = window.getSelection();
+                        if (!sel || sel.isCollapsed || !previewContainerRef.current) return;
+                        if (
+                          (sel.anchorNode && previewContainerRef.current.contains(sel.anchorNode)) ||
+                          (sel.focusNode && previewContainerRef.current.contains(sel.focusNode))
+                        ) {
+                          setSelectedText(sel.toString().trim());
+                        }
+                      }}
+                      className={`flex-1 min-w-0 ${
+                        folioMode === 'split'
+                          ? 'grid grid-cols-1 md:grid-cols-2 gap-5 items-stretch'
+                          : referenceNote
+                            ? 'max-w-full'
+                            : 'max-w-[72ch]'
+                      }`}
+                    >
+                      {(folioMode === 'write' || folioMode === 'split') && (
+                        <textarea
+                          ref={editorTextareaRef}
+                          value={draftContent}
+                          onSelect={(e) => {
+                            const ta = e.currentTarget;
+                            if (ta.selectionEnd > ta.selectionStart) {
+                              setSelectedText(
+                                ta.value.slice(ta.selectionStart, ta.selectionEnd).trim()
+                              );
+                            } else {
+                              setSelectedText('');
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (!slashTrigger) return;
+                            const matches = SLASH_TEMPLATES.filter(
+                              (t) =>
+                                !slashTrigger.query ||
+                                t.id.includes(slashTrigger.query) ||
+                                t.label.toLowerCase().includes(slashTrigger.query)
+                            );
+                            if (matches.length === 0) return;
+
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setSlashIndex((i) => (i + 1) % matches.length);
+                            } else if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setSlashIndex((i) => (i - 1 + matches.length) % matches.length);
+                            } else if (e.key === 'Enter' || e.key === 'Tab') {
+                              e.preventDefault();
+                              applySlashTemplate(matches[slashIndex % matches.length]);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setSlashTrigger(null);
+                            }
+                          }}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            const cursor = e.target.selectionStart ?? val.length;
+                            setDraftContent(val);
+                            const trig = detectSlashCommandTrigger(val, cursor);
+                            setSlashTrigger(trig);
+                            if (trig) setSlashIndex(0);
+                            scheduleAutosave(activeNote.id, draftTitle, val);
+                          }}
+                          placeholder="Write in clean Markdown... (Type / at the start of any line for Cornell, Meeting, Math, or Task blocks)"
+                          className={`w-full h-full min-h-[420px] resize-y bg-transparent text-[15px] leading-relaxed text-[#1E221F] focus:outline-none ${
+                            folioMode === 'split'
+                              ? 'md:pr-4 md:border-r md:border-[#EFEAE0]'
+                              : ''
+                          }`}
+                        />
+                      )}
+
+                      {folioMode === 'split' && (
+                        <div className="min-w-0 overflow-y-auto max-h-[560px] bg-[#FAF7F0]/65 border border-[#EFEAE0] rounded-xl p-4">
+                          <p className="text-[10px] uppercase tracking-wider font-semibold text-[#2D4A3E] mb-2">
+                            Live KaTeX &amp; Prose Mirror
+                          </p>
+                          <RichMarkdown className="text-sm text-[#1E221F]">
+                            {draftContent || '*Live preview appears here as you write…*'}
+                          </RichMarkdown>
+                        </div>
+                      )}
+
+                      {folioMode === 'read' && (
+                        <RichMarkdown className="text-sm text-[#1E221F]">
+                          {draftContent || '*No content yet.*'}
+                        </RichMarkdown>
+                      )}
+                    </div>
+
+                    <ManuscriptSpine
+                      content={draftContent}
+                      onJumpToHeading={(heading: ParsedHeading, idx: number) => {
+                        if (folioMode === 'read' && previewContainerRef.current) {
+                          const headingEls = previewContainerRef.current.querySelectorAll('h1, h2, h3');
+                          headingEls[idx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        } else if (editorTextareaRef.current) {
+                          const ta = editorTextareaRef.current;
+                          ta.focus();
+                          ta.setSelectionRange(heading.charIndex, heading.charIndex);
+                          const scrollTarget = Math.max(
+                            0,
+                            heading.ratio * ta.scrollHeight - ta.clientHeight * 0.25
+                          );
+                          ta.scrollTo({ top: scrollTarget, behavior: 'smooth' });
+                        }
+                      }}
+                    />
+                  </div>
+                </motion.div>
               </div>
             </>
           )}
@@ -951,6 +1435,33 @@ export function NotesView({
           </aside>
         )}
       </div>
+
+      {/* Full-Screen Active Recall Study Session Arena */}
+      <AnimatePresence>
+        {studySession.open && activeNote && (
+          <ActiveRecallSessionModal
+            primaryNote={activeNote}
+            liveTitle={draftTitle}
+            liveContent={draftContent}
+            allNotes={notes}
+            linkedCourse={courses.find((c) => c.id === activeNote.linkedCourseId)}
+            showDevanagari={showDevanagari}
+            initialMethod={studySession.method}
+            onLogCourseMinutes={onLogCourseStudyMinutes}
+            onSaveRevisionAsNote={async (revTitle, revContent) => {
+              const createdId = await onCreateNote({
+                title: revTitle.slice(0, 180),
+                collection: activeNote.collection,
+                content: revContent,
+              });
+              if (activeNote.linkedCourseId) {
+                await onUpdateNote(createdId, { linkedCourseId: activeNote.linkedCourseId });
+              }
+            }}
+            onClose={() => setStudySession((prev) => ({ ...prev, open: false }))}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -23,7 +23,14 @@ import {
   type NoteItem,
 } from '../types/aranya';
 import { getTodayKey, makeSafeId } from '../lib/firestore';
+import { motion } from 'motion/react';
 import { LotusDivider } from '../components/SacredMotifs';
+import { ARANYA_SPRING } from '../components/MotionPrimitives';
+import { BodhiSyllabusPath } from '../components/dynamics/BodhiSyllabusPath';
+import {
+  computeLessonFreshnessPct,
+  VivekaContemplationDeck,
+} from '../components/dynamics/VivekaContemplationDeck';
 
 interface StudyWisdomViewProps {
   showDevanagari: boolean;
@@ -92,6 +99,7 @@ export function StudyWisdomView({
   const [lContext, setLContext] = useState('');
   const [lPillar, setLPillar] = useState<LifePillar>('Atman');
   const [lInterval, setLInterval] = useState(30);
+  const moduleInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectedCourse = useMemo(
     () => courses.find((c) => c.id === selectedCourseId) || courses[0] || null,
@@ -192,24 +200,34 @@ export function StudyWisdomView({
             <button
               type="button"
               onClick={() => setMode('abhyasa')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                mode === 'abhyasa'
-                  ? 'bg-[#FFFDF9] text-[#1E221F] shadow-xs'
-                  : 'text-[#5E635C] hover:text-[#1E221F]'
+              className={`relative px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                mode === 'abhyasa' ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
               }`}
             >
-              Courses & Skills
+              {mode === 'abhyasa' && (
+                <motion.span
+                  layoutId="study-mode-pill"
+                  transition={ARANYA_SPRING}
+                  className="absolute inset-0 bg-[#FFFDF9] rounded-md shadow-xs"
+                />
+              )}
+              <span className="relative z-10">Courses &amp; Skills</span>
             </button>
             <button
               type="button"
               onClick={() => setMode('viveka')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                mode === 'viveka'
-                  ? 'bg-[#FFFDF9] text-[#1E221F] shadow-xs'
-                  : 'text-[#5E635C] hover:text-[#1E221F]'
+              className={`relative px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                mode === 'viveka' ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
               }`}
             >
-              Life Lessons ({lifeLessons.length})
+              {mode === 'viveka' && (
+                <motion.span
+                  layoutId="study-mode-pill"
+                  transition={ARANYA_SPRING}
+                  className="absolute inset-0 bg-[#FFFDF9] rounded-md shadow-xs"
+                />
+              )}
+              <span className="relative z-10">Life Lessons ({lifeLessons.length})</span>
             </button>
           </div>
 
@@ -442,6 +460,14 @@ export function StudyWisdomView({
                     </div>
                   </div>
 
+                  {/* Interactive Winding Bodhi Syllabus Branch */}
+                  <BodhiSyllabusPath
+                    course={selectedCourse}
+                    onToggleModule={(modId) => void handleToggleModule(selectedCourse, modId)}
+                    onStartStudyBlock={() => onStartFocusForCourse(selectedCourse)}
+                    onFocusAddInput={() => moduleInputRef.current?.focus()}
+                  />
+
                   {/* Modules & Syllabus Checklist */}
                   <div className="space-y-3">
                     <h3 className="text-xs font-semibold text-[#5E635C] uppercase tracking-wider">
@@ -482,6 +508,7 @@ export function StudyWisdomView({
 
                     <div className="flex items-center gap-2 pt-1">
                       <input
+                        ref={moduleInputRef}
                         type="text"
                         value={newModuleTitle}
                         onChange={(e) => setNewModuleTitle(e.target.value)}
@@ -655,6 +682,16 @@ export function StudyWisdomView({
             </form>
           )}
 
+          {/* 3D Stacked Spaced-Contemplation Deck */}
+          {filteredLessons.length > 0 && (
+            <VivekaContemplationDeck
+              lessons={filteredLessons}
+              todayKey={todayKey}
+              showDevanagari={showDevanagari}
+              onReviewLesson={onReviewLesson}
+            />
+          )}
+
           {/* Filter + Search bar */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -705,6 +742,7 @@ export function StudyWisdomView({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               {filteredLessons.map((lesson) => {
                 const dueForReview = lesson.nextRevisitAt <= todayKey;
+                const freshnessPct = computeLessonFreshnessPct(lesson, todayKey);
                 return (
                   <article
                     key={lesson.id}
@@ -759,18 +797,28 @@ export function StudyWisdomView({
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between pt-3 border-t border-[#EFEAE0] text-xs">
-                      <span className="tabular-nums-mono text-[#5E635C]">
-                        Next revisit: {lesson.nextRevisitAt}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void onReviewLesson(lesson)}
-                        className="inline-flex items-center gap-1 font-medium text-[#2D4A3E] hover:text-[#223A30] whitespace-nowrap"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        Mark Reflected
-                      </button>
+                    <div className="space-y-2 pt-3 border-t border-[#EFEAE0] text-xs">
+                      <div className="h-1 bg-[#EFEAE0] rounded-full overflow-hidden" title="Spaced resurfacing cadence progress">
+                        <div
+                          style={{ width: `${freshnessPct}%` }}
+                          className={`h-full rounded-full transition-[width] duration-300 ${
+                            dueForReview ? 'bg-[#A84B2F]' : 'bg-[#2D4A3E]/70'
+                          }`}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="tabular-nums-mono text-[#5E635C]">
+                          Next revisit: {lesson.nextRevisitAt}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void onReviewLesson(lesson)}
+                          className="inline-flex items-center gap-1 font-medium text-[#2D4A3E] hover:text-[#223A30] whitespace-nowrap"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Mark Reflected
+                        </button>
+                      </div>
                     </div>
                   </article>
                 );

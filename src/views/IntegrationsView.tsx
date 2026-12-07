@@ -18,6 +18,7 @@ import type {
   UserProfile,
 } from '../types/aranya';
 import { parseIcsTextOnServer } from '../lib/api';
+import { SamyogaTopology, type ProviderNodeId } from '../components/dynamics/SamyogaTopology';
 
 interface IntegrationsViewProps {
   user: User;
@@ -107,6 +108,7 @@ export function IntegrationsView({
   const [showFlowTemplates, setShowFlowTemplates] = useState(false);
   const [schoolEmailInput, setSchoolEmailInput] = useState(activeSchoolEmail);
   const [savingEmail, setSavingEmail] = useState(false);
+  const [selectedNode, setSelectedNode] = useState<ProviderNodeId | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -140,9 +142,7 @@ export function IntegrationsView({
     }
   };
 
-  const handleIcsUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const ingestIcsFile = async (file: File) => {
     setIcsImporting(true);
     try {
       const text = await file.text();
@@ -159,6 +159,21 @@ export function IntegrationsView({
       setIcsImporting(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
+  };
+
+  const handleIcsUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await ingestIcsFile(file);
+  };
+
+  const handleFocusProviderNode = (nodeId: ProviderNodeId) => {
+    setSelectedNode(nodeId);
+    const el = document.getElementById(`provider-card-${nodeId}`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    window.setTimeout(() => {
+      setSelectedNode((cur) => (cur === nodeId ? null : cur));
+    }, 2400);
   };
 
   const handleCopy = (val: string, label: string) => {
@@ -206,10 +221,45 @@ export function IntegrationsView({
         </button>
       </div>
 
+      {/* Interactive Samyoga Ecosystem Sync Conduit */}
+      <SamyogaTopology
+        showDevanagari={showDevanagari}
+        googleConnected={googleConnected}
+        hasGoogleToken={hasGoogleToken}
+        isFetching={isFetching}
+        emailSyncRunning={emailSyncRunning}
+        icsImporting={icsImporting}
+        canvasApiConnected={Boolean(feed?.health.canvas.connected)}
+        geminiConnected={Boolean(feed?.health.gemini.connected)}
+        outboundReady={Boolean(googleConnected && activeSchoolEmail)}
+        selectedNode={selectedNode}
+        counts={{
+          events: (feed?.events.length ?? 0) + importedEvents.length,
+          tasks: feed?.tasks.length ?? 0,
+          driveFiles: feed?.driveFiles.length ?? 0,
+          bridgeEvents: emailBridge?.syncedEventCount ?? 0,
+          bridgeTasks: emailBridge?.syncedTaskCount ?? 0,
+          importedIcs: importedEvents.length,
+        }}
+        onSelectNode={handleFocusProviderNode}
+        onRefreshAll={onRefreshFeed}
+        onReconnectGoogle={() => void onReconnectGoogle()}
+        onRunEmailSync={() => void onRunEmailSyncNow(false)}
+        onDropIcsFile={(file) => void ingestIcsFile(file)}
+        onTriggerIcsPicker={() => fileInputRef.current?.click()}
+      />
+
       {/* Integrations Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Google Suite */}
-        <section className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-4">
+        <section
+          id="provider-card-google"
+          className={`bg-[#FFFDF9] border rounded-xl p-6 space-y-4 transition-colors ${
+            selectedNode === 'google'
+              ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/20'
+              : 'border-[#E2DBD0]'
+          }`}
+        >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <h2 className="font-editorial text-xl font-medium">Google Suite</h2>
@@ -275,7 +325,14 @@ export function IntegrationsView({
         </section>
 
         {/* Microsoft 365 via Gmail <-> Power Automate Email Sync Bridge */}
-        <section className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-4">
+        <section
+          id="provider-card-microsoft"
+          className={`bg-[#FFFDF9] border rounded-xl p-6 space-y-4 transition-colors ${
+            selectedNode === 'microsoft'
+              ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/20'
+              : 'border-[#E2DBD0]'
+          }`}
+        >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <h2 className="font-editorial text-xl font-medium">
@@ -471,7 +528,14 @@ export function IntegrationsView({
         </section>
 
         {/* Canvas LMS + ICS Fallback */}
-        <section className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-4">
+        <section
+          id="provider-card-canvas"
+          className={`bg-[#FFFDF9] border rounded-xl p-6 space-y-4 transition-colors ${
+            selectedNode === 'canvas'
+              ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/20'
+              : 'border-[#E2DBD0]'
+          }`}
+        >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <h2 className="font-editorial text-xl font-medium">Canvas LMS</h2>
@@ -538,7 +602,14 @@ export function IntegrationsView({
         </section>
 
         {/* Cloud Sync, Gemini & Preferences */}
-        <section className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 space-y-5">
+        <section
+          id="provider-card-cloud"
+          className={`bg-[#FFFDF9] border rounded-xl p-6 space-y-5 transition-colors ${
+            selectedNode === 'cloud'
+              ? 'border-[#2D4A3E] ring-2 ring-[#2D4A3E]/20'
+              : 'border-[#E2DBD0]'
+          }`}
+        >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <h2 className="font-editorial text-xl font-medium">Account, Cloud Sync & Preferences</h2>
