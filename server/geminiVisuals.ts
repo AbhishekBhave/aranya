@@ -1,13 +1,13 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type { GoogleGenAI } from '@google/genai';
 
 export const GENERATED_IMAGES_DIR = path.resolve(process.cwd(), 'data', 'generated-images');
+const FALLBACK_IMAGES_DIR = path.resolve(os.tmpdir(), 'aranya-generated-images');
 export const GEMINI_IMAGE_MODEL = 'gemini-nano-banana-2.1';
 export const GEMINI_TEXT_MODEL = 'gemini-4-hydrogen';
-
-export type ImageGenerationMode = 'auto' | 'always' | 'off';
 
 const ALLOWED_ASPECT_RATIOS = new Set([
   '1:1',
@@ -21,6 +21,8 @@ const ALLOWED_ASPECT_RATIOS = new Set([
   '16:9',
   '21:9',
 ]);
+
+export type ImageGenerationMode = 'auto' | 'always' | 'off';
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/png': '.png',
@@ -49,22 +51,30 @@ export interface SavedImageResult {
 export function saveGeneratedImage(
   base64Data: string,
   mimeType = 'image/png',
-  targetDir = GENERATED_IMAGES_DIR
+  targetDir?: string
 ): SavedImageResult {
   const normalizedMime = mimeType.toLowerCase().split(';')[0].trim();
   const ext = MIME_TO_EXT[normalizedMime] || '.png';
   const resolvedMime = EXT_TO_MIME[ext] || 'image/png';
   const filename = `img_${crypto.randomBytes(16).toString('hex')}${ext}`;
+  const bytes = Buffer.from(base64Data, 'base64');
 
-  fs.mkdirSync(targetDir, { recursive: true });
-  const filePath = path.join(targetDir, filename);
-  fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
-
-  return {
-    filename,
-    url: `/api/gemini/images/${filename}`,
-    mimeType: resolvedMime,
-  };
+  const dirsToTry = targetDir ? [targetDir] : [GENERATED_IMAGES_DIR, FALLBACK_IMAGES_DIR];
+  let lastError: unknown = null;
+  for (const dir of dirsToTry) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, filename), bytes);
+      return {
+        filename,
+        url: `/api/gemini/images/${filename}`,
+        mimeType: resolvedMime,
+      };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Could not persist generated image.');
 }
 
 /**
@@ -73,24 +83,27 @@ export function saveGeneratedImage(
  */
 export function resolveGeneratedImagePath(
   filename: string,
-  targetDir = GENERATED_IMAGES_DIR
+  targetDir?: string
 ): { filePath: string; mimeType: string } | null {
   if (!/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/i.test(filename)) {
     return null;
   }
-  const baseDir = path.resolve(targetDir);
-  const filePath = path.resolve(baseDir, filename);
-  if (!filePath.startsWith(baseDir + path.sep)) {
-    return null;
-  }
-  if (!fs.existsSync(filePath)) {
-    return null;
-  }
+  const dirsToSearch = targetDir ? [targetDir] : [GENERATED_IMAGES_DIR, FALLBACK_IMAGES_DIR];
   const ext = path.extname(filename).toLowerCase();
-  return {
-    filePath,
-    mimeType: EXT_TO_MIME[ext] || 'image/png',
-  };
+  for (const dir of dirsToSearch) {
+    const baseDir = path.resolve(dir);
+    const filePath = path.resolve(baseDir, filename);
+    if (!filePath.startsWith(baseDir + path.sep)) {
+      continue;
+    }
+    if (fs.existsSync(filePath)) {
+      return {
+        filePath,
+        mimeType: EXT_TO_MIME[ext] || 'image/png',
+      };
+    }
+  }
+  return null;
 }
 
 export function normalizeAspectRatio(aspectRatio?: string): string {
