@@ -81,6 +81,14 @@ import {
 } from './lib/firestore';
 import { getMsUntilNextLocalMidnight } from './lib/taskRollover';
 import {
+  loadPersistedFocusSession,
+  type FocusTimerSession,
+} from './lib/focusTimer';
+import {
+  formatCourseLabel,
+  reconcileCourseNotebookSources,
+} from './lib/courseNotebookSync';
+import {
   createGoogleCalendarEvent,
   pushEventToOutlookCalendarWebhook,
   pushTaskToMicrosoftTodoWebhook,
@@ -146,16 +154,36 @@ export default function App() {
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Navigation & Overlays
-  const [activeNav, setActiveNav] = useState<NavSection>('today');
+  // Navigation & Overlays (persisted in sessionStorage so refreshes stay on the active section)
+  const [activeNav, setActiveNav] = useState<NavSection>(() => {
+    if (typeof window === 'undefined') return 'today';
+    try {
+      const saved = window.sessionStorage.getItem('aranya_active_nav_v1');
+      if (saved && NAV_ITEMS.some((item) => item.id === saved)) {
+        return saved as NavSection;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'today';
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showQuickAdd, setShowQuickAdd] = useState(false);
   const [showSandhya, setShowSandhya] = useState(false);
-  const [focusOverlay, setFocusOverlay] = useState<{ open: boolean; block: FocusBlock | null }>({
+  const [focusOverlay, setFocusOverlay] = useState<{
+    open: boolean;
+    minimized: boolean;
+    block: FocusBlock | null;
+    persistedSession?: FocusTimerSession | null;
+  }>({
     open: false,
+    minimized: false,
     block: null,
+    persistedSession: null,
   });
   const [selectedNotebookId, setSelectedNotebookId] = useState<string | null>(null);
+  const [focusedNoteId, setFocusedNoteId] = useState<string | null>(null);
+  const [focusedStudyCourseId, setFocusedStudyCourseId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [emailSyncRunning, setEmailSyncRunning] = useState(false);
@@ -165,8 +193,13 @@ export default function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [tasksLoaded, setTasksLoaded] = useState(false);
+  const [coursesLoaded, setCoursesLoaded] = useState(false);
+  const [notesLoaded, setNotesLoaded] = useState(false);
+  const [notebooksLoaded, setNotebooksLoaded] = useState(false);
   const [todayKey, setTodayKey] = useState<string>(() => getTodayKey());
   const rolloverInFlightRef = useRef(false);
+  const creatingCourseNbIdsRef = useRef<Set<string>>(new Set());
+  const restoredFocusForUidRef = useRef<string | null>(null);
   const [focusBlocks, setFocusBlocks] = useState<FocusBlock[]>([]);
   const [goals, setGoals] = useState<GoalItem[]>([]);
   const [courses, setCourses] = useState<CourseItem[]>([]);
@@ -176,6 +209,15 @@ export default function App() {
   const [aiChats, setAiChats] = useState<AiChatThread[]>([]);
   const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
   const [importedEvents, setImportedEvents] = useState<ImportedEvent[]>([]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.sessionStorage.setItem('aranya_active_nav_v1', activeNav);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeNav]);
 
   const showToast = useCallback(
     (message: string, tone: ToastNotice['tone'] = 'default', undoAction?: () => Promise<void> | void) => {
@@ -202,10 +244,14 @@ export default function App() {
           setAuthError(err instanceof Error ? err.message : 'Could not initialize workspace');
         }
       } else {
+        restoredFocusForUidRef.current = null;
         setProfileReady(false);
         setProfile(null);
         setTasks([]);
         setTasksLoaded(false);
+        setCoursesLoaded(false);
+        setNotesLoaded(false);
+        setNotebooksLoaded(false);
         setFocusBlocks([]);
         setGoals([]);
         setCourses([]);
@@ -235,10 +281,19 @@ export default function App() {
       }),
       subscribeFocusBlocks(uid, setFocusBlocks),
       subscribeGoals(uid, setGoals),
-      subscribeCourses(uid, setCourses),
+      subscribeCourses(uid, (items) => {
+        setCourses(items);
+        setCoursesLoaded(true);
+      }),
       subscribeLifeLessons(uid, setLifeLessons),
-      subscribeNotes(uid, setNotes),
-      subscribeNotebooks(uid, setNotebooks),
+      subscribeNotes(uid, (items) => {
+        setNotes(items);
+        setNotesLoaded(true);
+      }),
+      subscribeNotebooks(uid, (items) => {
+        setNotebooks(items);
+        setNotebooksLoaded(true);
+      }),
       subscribeAiChats(uid, setAiChats),
       subscribeDailyLogs(uid, setDailyLogs),
       subscribeImportedEvents(uid, setImportedEvents),
@@ -690,67 +745,225 @@ export default function App() {
     });
   };
 
-  const handleCompleteFocusBlock = async (block: FocusBlock, elapsedMins: number) => {
-    if (!user) return;
-    await updateFocusBlockStatus(user.uid, block.id, 'completed', false);
-    if (block.linkedTaskId) {
-      const task = tasks.find((t) => t.id === block.linkedTaskId);
-      if (task) {
-        await addTaskFocusMinutes(user.uid, task.id, task.focusMinutesLogged + elapsedMins);
-      }
+  // Restore any active running/reset focus session after a page refresh
+  useEffect(() => {
+    if (!user || !profileReady) return;
+    if (restoredFocusForUidRef.current === user.uid) return;
+    restoredFocusForUidRef.current = user.uid;
+    const persisted = loadPersistedFocusSession(user.uid);
+    if (persisted && (persisted.phase === 'running' || persisted.phase === 'reset')) {
+      setFocusOverlay((prev) =>
+        prev.open
+          ? prev
+          : {
+              open: true,
+              minimized: true,
+              block: persisted.block,
+              persistedSession: persisted,
+            }
+      );
     }
-    if (block.linkedGoalId) {
-      const goal = goals.find((g) => g.id === block.linkedGoalId);
-      if (goal) {
-        await updateGoalEffortBlocks(user.uid, goal.id, goal.completedFocusBlocks + 1);
+  }, [user, profileReady]);
+
+  // Automatic Course-Denoted Note <-> Course Sources & Course Notebook Live Reconciliation
+  useEffect(() => {
+    if (!user || !profileReady || !coursesLoaded || !notesLoaded || !notebooksLoaded) return;
+    const uid = user.uid;
+
+    const timer = window.setTimeout(() => {
+      for (const course of courses) {
+        const existingNb = notebooks.find((nb) => nb.linkedCourseId === course.id);
+        const courseNotes = notes.filter((n) => n.linkedCourseId === course.id);
+
+        if (existingNb) {
+          const { nextSources, changed } = reconcileCourseNotebookSources({
+            course,
+            existingSources: existingNb.sources,
+            allNotes: notes,
+            createId: () => makeSafeId('src'),
+          });
+          if (changed) {
+            void updateNotebookSources(uid, existingNb.id, nextSources);
+          }
+        } else if (
+          courseNotes.length > 0 &&
+          !creatingCourseNbIdsRef.current.has(course.id)
+        ) {
+          creatingCourseNbIdsRef.current.add(course.id);
+          const { nextSources } = reconcileCourseNotebookSources({
+            course,
+            existingSources: [],
+            allNotes: notes,
+            createId: () => makeSafeId('src'),
+          });
+          void createNotebook(uid, {
+            title: formatCourseLabel(course),
+            pillar: course.pillar,
+            linkedCourseId: course.id,
+            sources: nextSources,
+          }).finally(() => {
+            creatingCourseNbIdsRef.current.delete(course.id);
+          });
+        }
       }
-    }
-    if (block.linkedCourseId) {
-      const course = courses.find((c) => c.id === block.linkedCourseId);
-      if (course) {
-        await updateCourseStudyMinutes(user.uid, course.id, course.studyMinutesLogged + elapsedMins);
+    }, 250);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    user,
+    profileReady,
+    coursesLoaded,
+    notesLoaded,
+    notebooksLoaded,
+    courses,
+    notes,
+    notebooks,
+  ]);
+
+  const handleCompleteFocusBlock = useCallback(
+    async (block: FocusBlock, elapsedMins: number) => {
+      if (!user) return;
+      await updateFocusBlockStatus(user.uid, block.id, 'completed', false);
+      if (block.linkedTaskId) {
+        const task = tasks.find((t) => t.id === block.linkedTaskId);
+        if (task) {
+          await addTaskFocusMinutes(user.uid, task.id, task.focusMinutesLogged + elapsedMins);
+        }
       }
-    }
-    showToast(`Logged ${elapsedMins}m Ekagrata block.`, 'success');
-  };
+      if (block.linkedGoalId) {
+        const goal = goals.find((g) => g.id === block.linkedGoalId);
+        if (goal) {
+          await updateGoalEffortBlocks(user.uid, goal.id, goal.completedFocusBlocks + 1);
+        }
+      }
+      if (block.linkedCourseId) {
+        const course = courses.find((c) => c.id === block.linkedCourseId);
+        if (course) {
+          await updateCourseStudyMinutes(
+            user.uid,
+            course.id,
+            course.studyMinutesLogged + elapsedMins
+          );
+        }
+      }
+      showToast(`Logged ${elapsedMins}m Ekagrata block.`, 'success');
+    },
+    [user, tasks, goals, courses, showToast]
+  );
+
+  const syncCourseNotebookImmediately = useCallback(
+    async (course: CourseItem, projectedNotes: NoteItem[]): Promise<string> => {
+      if (!user) return '';
+      const existing = notebooks.find((n) => n.linkedCourseId === course.id);
+      if (existing) {
+        const { nextSources, changed } = reconcileCourseNotebookSources({
+          course,
+          existingSources: existing.sources,
+          allNotes: projectedNotes,
+          createId: () => makeSafeId('src'),
+        });
+        if (changed) {
+          await updateNotebookSources(user.uid, existing.id, nextSources);
+        }
+        return existing.id;
+      }
+
+      creatingCourseNbIdsRef.current.add(course.id);
+      try {
+        const { nextSources } = reconcileCourseNotebookSources({
+          course,
+          existingSources: [],
+          allNotes: projectedNotes,
+          createId: () => makeSafeId('src'),
+        });
+        return await createNotebook(user.uid, {
+          title: formatCourseLabel(course),
+          pillar: course.pillar,
+          linkedCourseId: course.id,
+          sources: nextSources,
+        });
+      } finally {
+        creatingCourseNbIdsRef.current.delete(course.id);
+      }
+    },
+    [user, notebooks]
+  );
+
+  const handleUpdateNoteWithCourseSync = useCallback(
+    async (
+      noteId: string,
+      patch: Partial<
+        Pick<
+          NoteItem,
+          | 'title'
+          | 'content'
+          | 'collection'
+          | 'linkedCourseId'
+          | 'linkedGoalId'
+          | 'linkedLessonId'
+          | 'driveAttachments'
+        >
+      >
+    ) => {
+      if (!user) return;
+      const prevNote = notes.find((n) => n.id === noteId);
+      await updateNote(user.uid, noteId, patch);
+
+      if (
+        patch.linkedCourseId !== undefined &&
+        patch.linkedCourseId !== (prevNote?.linkedCourseId || '')
+      ) {
+        const projectedNotes = notes.map((n) =>
+          n.id === noteId ? { ...n, ...patch } : n
+        );
+
+        // Remove from previous course notebook immediately if reassigned/unlinked
+        if (prevNote?.linkedCourseId) {
+          const oldCourse = courses.find((c) => c.id === prevNote.linkedCourseId);
+          const oldNb = notebooks.find((nb) => nb.linkedCourseId === prevNote.linkedCourseId);
+          if (oldCourse && oldNb) {
+            const { nextSources, changed } = reconcileCourseNotebookSources({
+              course: oldCourse,
+              existingSources: oldNb.sources,
+              allNotes: projectedNotes,
+              createId: () => makeSafeId('src'),
+            });
+            if (changed) {
+              await updateNotebookSources(user.uid, oldNb.id, nextSources);
+            }
+          }
+        }
+
+        if (patch.linkedCourseId) {
+          const targetCourse = courses.find((c) => c.id === patch.linkedCourseId);
+          if (targetCourse) {
+            await syncCourseNotebookImmediately(targetCourse, projectedNotes);
+            const noteLabel = (patch.title ?? prevNote?.title ?? 'Note').trim() || 'Note';
+            showToast(
+              `Added "${noteLabel.slice(0, 42)}" to ${
+                targetCourse.code || targetCourse.title
+              } Sources & Course Notebook.`,
+              'success'
+            );
+          }
+        } else if (prevNote?.linkedCourseId) {
+          const oldCourse = courses.find((c) => c.id === prevNote.linkedCourseId);
+          showToast(
+            `Unlinked note from ${oldCourse ? oldCourse.code || oldCourse.title : 'course'} sources.`
+          );
+        }
+      }
+    },
+    [user, notes, courses, notebooks, syncCourseNotebookImmediately, showToast]
+  );
 
   const handleOpenCourseNotebook = async (course: CourseItem) => {
     if (!user) return;
-    const existing = notebooks.find((n) => n.linkedCourseId === course.id);
-    if (existing) {
-      setSelectedNotebookId(existing.id);
+    const nbId = await syncCourseNotebookImmediately(course, notes);
+    if (nbId) {
+      setSelectedNotebookId(nbId);
       setActiveNav('notebook');
-      return;
     }
-    const courseNotes = notes.filter((n) => n.linkedCourseId === course.id);
-    const syllabusSource = {
-      id: makeSafeId('src'),
-      kind: 'course' as const,
-      refId: course.id,
-      title: `${course.code ? `${course.code} · ` : ''}${course.title} Syllabus`,
-      content: `Course: ${course.title}\nModules:\n${
-        course.modules.map((m) => `- [${m.completed ? 'x' : ' '}] ${m.title}`).join('\n') ||
-        'No modules yet.'
-      }`,
-      enabled: true,
-    };
-    const noteSources = courseNotes.slice(0, 10).map((n) => ({
-      id: makeSafeId('src'),
-      kind: 'note' as const,
-      refId: n.id,
-      title: n.title,
-      content: n.content || '(Empty note)',
-      enabled: true,
-    }));
-    const nbId = await createNotebook(user.uid, {
-      title: course.code ? `${course.code} · ${course.title}` : course.title,
-      pillar: course.pillar,
-      linkedCourseId: course.id,
-      sources: [syllabusSource, ...noteSources],
-    });
-    setSelectedNotebookId(nbId);
-    setActiveNav('notebook');
-    showToast('Opened grounded Gemini Notebook for this course.', 'success');
   };
 
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeNav) || NAV_ITEMS[0];
@@ -1003,11 +1216,21 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={() => setFocusOverlay({ open: true, block: null })}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#A84B2F] bg-[#FFFDF9] border border-[#E2DBD0] hover:bg-[#F6E9E4]/65 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              onClick={() =>
+                setFocusOverlay((prev) =>
+                  prev.open
+                    ? { ...prev, open: true, minimized: false }
+                    : { open: true, minimized: false, block: null, persistedSession: null }
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                focusOverlay.open
+                  ? 'text-[#2D4A3E] bg-[#E5EFE9] border-[#2D4A3E]/40 hover:bg-[#D5E6DC]'
+                  : 'text-[#A84B2F] bg-[#FFFDF9] border-[#E2DBD0] hover:bg-[#F6E9E4]/65'
+              }`}
             >
               <Focus className="w-3.5 h-3.5" />
-              Ekagrata Focus
+              {focusOverlay.open ? 'Focus Active' : 'Ekagrata Focus'}
             </button>
             <button
               type="button"
@@ -1071,7 +1294,9 @@ export default function App() {
               onPushBlockToGoogleCal={handlePushBlockToGoogleCal}
               onPushBlockToOutlookCal={handlePushBlockToOutlookCal}
               onPushTaskToMicrosoftTodo={handlePushTaskToMicrosoftTodo}
-              onLaunchFocusBlock={(block) => setFocusOverlay({ open: true, block })}
+              onLaunchFocusBlock={(block) =>
+                setFocusOverlay({ open: true, minimized: false, block, persistedSession: null })
+              }
               onStartQuickFocusForTask={async (task) => {
                 const nowTime = new Date().toTimeString().slice(0, 5);
                 const id = await createFocusBlock(user.uid, {
@@ -1085,6 +1310,8 @@ export default function App() {
                 });
                 setFocusOverlay({
                   open: true,
+                  minimized: false,
+                  persistedSession: null,
                   block: {
                     id,
                     ownerId: user.uid,
@@ -1165,6 +1392,8 @@ export default function App() {
                 });
                 setFocusOverlay({
                   open: true,
+                  minimized: false,
+                  persistedSession: null,
                   block: {
                     id,
                     ownerId: user.uid,
@@ -1189,6 +1418,9 @@ export default function App() {
               courses={courses}
               lifeLessons={lifeLessons}
               notes={notes}
+              notebooks={notebooks}
+              focusedCourseId={focusedStudyCourseId}
+              onConsumeFocusedCourseId={() => setFocusedStudyCourseId(null)}
               canvasCourses={feed?.canvasCourses || []}
               canvasTasks={(feed?.tasks || []).filter((t) => t.source === 'canvas')}
               onCreateCourse={async (input) => {
@@ -1213,6 +1445,8 @@ export default function App() {
                 });
                 setFocusOverlay({
                   open: true,
+                  minimized: false,
+                  persistedSession: null,
                   block: {
                     id,
                     ownerId: user.uid,
@@ -1227,6 +1461,16 @@ export default function App() {
                 });
               }}
               onOpenCourseNotebook={handleOpenCourseNotebook}
+              onOpenNoteFromCourse={(noteId) => {
+                setFocusedNoteId(noteId);
+                setActiveNav('notes');
+              }}
+              onDenoteNoteToCourse={(noteId, courseId) =>
+                handleUpdateNoteWithCourseSync(noteId, { linkedCourseId: courseId })
+              }
+              onUnlinkNoteFromCourse={(noteId) =>
+                handleUpdateNoteWithCourseSync(noteId, { linkedCourseId: '' })
+              }
               onCreateLesson={async (input) => {
                 await createLifeLesson(user.uid, input);
                 showToast('Saved to Viveka Life Lessons.', 'success');
@@ -1252,6 +1496,7 @@ export default function App() {
           {activeNav === 'notes' && (
             <PageTransition key="notes">
             <NotesView
+              userId={user.uid}
               showDevanagari={showDevanagari}
               notes={notes}
               courses={courses}
@@ -1259,9 +1504,69 @@ export default function App() {
               lifeLessons={lifeLessons}
               driveFiles={feed?.driveFiles || []}
               googleConnected={Boolean(feed?.health.google.connected)}
-              onCreateNote={(input) => createNote(user.uid, input)}
-              onCreateNotesBatch={(inputs) => createNotesBatch(user.uid, inputs)}
-              onUpdateNote={(noteId, patch) => updateNote(user.uid, noteId, patch)}
+              focusedNoteId={focusedNoteId}
+              onConsumeFocusedNoteId={() => setFocusedNoteId(null)}
+              onCreateNote={async (input) => {
+                const createdId = await createNote(user.uid, input);
+                if (input.linkedCourseId) {
+                  const targetCourse = courses.find((c) => c.id === input.linkedCourseId);
+                  if (targetCourse) {
+                    const projected: NoteItem = {
+                      id: createdId,
+                      ownerId: user.uid,
+                      title: input.title,
+                      content: input.content || '',
+                      collection: input.collection,
+                      linkedCourseId: input.linkedCourseId,
+                      driveAttachments: [],
+                    };
+                    await syncCourseNotebookImmediately(targetCourse, [projected, ...notes]);
+                    showToast(
+                      `Added "${input.title.slice(0, 42)}" to ${
+                        targetCourse.code || targetCourse.title
+                      } Sources & Course Notebook.`,
+                      'success'
+                    );
+                  }
+                }
+                return createdId;
+              }}
+              onCreateNotesBatch={async (inputs) => {
+                const createdIds = await createNotesBatch(user.uid, inputs);
+                const linkedCourseIds = Array.from(
+                  new Set(inputs.map((i) => i.linkedCourseId).filter((x): x is string => Boolean(x)))
+                );
+                if (linkedCourseIds.length > 0) {
+                  const projectedNew: NoteItem[] = inputs.map((inp, idx) => ({
+                    id: createdIds[idx],
+                    ownerId: user.uid,
+                    title: inp.title,
+                    content: inp.content || '',
+                    collection: inp.collection || 'Course Notes',
+                    linkedCourseId: inp.linkedCourseId,
+                    driveAttachments: inp.driveAttachments || [],
+                  }));
+                  for (const cid of linkedCourseIds) {
+                    const targetCourse = courses.find((c) => c.id === cid);
+                    if (targetCourse) {
+                      await syncCourseNotebookImmediately(targetCourse, [...projectedNew, ...notes]);
+                      showToast(
+                        `Synced ${projectedNew.filter((p) => p.linkedCourseId === cid).length} imported note${
+                          projectedNew.length === 1 ? '' : 's'
+                        } into ${targetCourse.code || targetCourse.title} Sources & Notebook.`,
+                        'success'
+                      );
+                    }
+                  }
+                }
+                return createdIds;
+              }}
+              onUpdateNote={handleUpdateNoteWithCourseSync}
+              onOpenCourseNotebook={handleOpenCourseNotebook}
+              onNavigateToCourseInStudy={(courseId) => {
+                setFocusedStudyCourseId(courseId);
+                setActiveNav('study');
+              }}
               onDeleteNote={async (noteId) => {
                 await deleteNote(user.uid, noteId);
                 showToast('Note deleted.');
@@ -1401,6 +1706,12 @@ export default function App() {
               onUpdateNotebookSources={(id, sources) =>
                 updateNotebookSources(user.uid, id, sources)
               }
+              onDenoteNoteToCourse={(noteId, courseId) =>
+                handleUpdateNoteWithCourseSync(noteId, { linkedCourseId: courseId })
+              }
+              onUnlinkNoteFromCourse={(noteId) =>
+                handleUpdateNoteWithCourseSync(noteId, { linkedCourseId: '' })
+              }
               onUpdateNotebookMessages={(id, messages) =>
                 updateNotebookMessages(user.uid, id, messages)
               }
@@ -1411,8 +1722,28 @@ export default function App() {
                 await deleteNotebook(user.uid, id);
                 showToast('Notebook deleted.');
               }}
-              onSaveArtifactAsNote={async (title, content, collection) => {
-                await createNote(user.uid, { title, content, collection });
+              onSaveArtifactAsNote={async (title, content, collection, linkedCourseId) => {
+                const noteId = await createNote(user.uid, {
+                  title,
+                  content,
+                  collection,
+                  linkedCourseId,
+                });
+                if (linkedCourseId) {
+                  const targetCourse = courses.find((c) => c.id === linkedCourseId);
+                  if (targetCourse) {
+                    const projected: NoteItem = {
+                      id: noteId,
+                      ownerId: user.uid,
+                      title,
+                      content,
+                      collection,
+                      linkedCourseId,
+                      driveAttachments: [],
+                    };
+                    await syncCourseNotebookImmediately(targetCourse, [projected, ...notes]);
+                  }
+                }
                 showToast(`Saved "${title}" to Notes.`, 'success');
               }}
               onCreateTaskFromChat={async (title) => {
@@ -1471,10 +1802,13 @@ export default function App() {
         </main>
       </div>
 
-      {/* Ekagrata Full-Screen Deep Focus Overlay */}
+      {/* Ekagrata Full-Screen Deep Focus Overlay (or Minimized Live Timer Pill) */}
       {focusOverlay.open && (
         <EkagrataFocusMode
+          userId={user.uid}
           activeBlock={focusOverlay.block}
+          initialPersistedSession={focusOverlay.persistedSession}
+          minimized={focusOverlay.minimized}
           tasks={tasks}
           goals={goals}
           courses={courses}
@@ -1506,7 +1840,16 @@ export default function App() {
           }}
           onCompleteBlock={handleCompleteFocusBlock}
           onAcknowledgeResetBreak={(blockId) => acknowledgeResetBreak(user.uid, blockId)}
-          onClose={() => setFocusOverlay({ open: false, block: null })}
+          onMinimize={() =>
+            setFocusOverlay((prev) => ({ ...prev, minimized: true }))
+          }
+          onExpand={() =>
+            setFocusOverlay((prev) => ({ ...prev, open: true, minimized: false }))
+          }
+          onClose={() =>
+            setFocusOverlay({ open: false, minimized: false, block: null, persistedSession: null })
+          }
+          onNotify={(msg, tone) => showToast(msg, tone)}
         />
       )}
 
@@ -1592,7 +1935,27 @@ export default function App() {
             showToast('Life lesson saved.', 'success');
           }}
           onCreateNote={async (input) => {
-            await createNote(user.uid, input);
+            const noteId = await createNote(user.uid, input);
+            if (input.linkedCourseId) {
+              const targetCourse = courses.find((c) => c.id === input.linkedCourseId);
+              if (targetCourse) {
+                const projected: NoteItem = {
+                  id: noteId,
+                  ownerId: user.uid,
+                  title: input.title,
+                  content: input.content || '',
+                  collection: input.collection,
+                  linkedCourseId: input.linkedCourseId,
+                  driveAttachments: [],
+                };
+                await syncCourseNotebookImmediately(targetCourse, [projected, ...notes]);
+                showToast(
+                  `Note saved & added to ${targetCourse.code || targetCourse.title} Sources & Notebook.`,
+                  'success'
+                );
+                return;
+              }
+            }
             showToast('Note created.', 'success');
           }}
           onClose={() => setShowQuickAdd(false)}

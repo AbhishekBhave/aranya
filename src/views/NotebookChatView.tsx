@@ -95,10 +95,17 @@ interface NotebookChatViewProps {
   onSelectNotebookId: (id: string | null) => void;
   onCreateNotebook: (title: string) => Promise<string>;
   onUpdateNotebookSources: (notebookId: string, sources: NotebookSource[]) => Promise<void>;
+  onDenoteNoteToCourse?: (noteId: string, courseId: string) => Promise<void>;
+  onUnlinkNoteFromCourse?: (noteId: string) => Promise<void>;
   onUpdateNotebookMessages: (notebookId: string, messages: ChatMessage[]) => Promise<void>;
   onUpdateNotebookArtifacts: (notebookId: string, artifacts: NotebookArtifact[]) => Promise<void>;
   onDeleteNotebook: (notebookId: string) => Promise<void>;
-  onSaveArtifactAsNote: (title: string, content: string, collection: NoteCollection) => Promise<void>;
+  onSaveArtifactAsNote: (
+    title: string,
+    content: string,
+    collection: NoteCollection,
+    linkedCourseId?: string
+  ) => Promise<void>;
   onCreateTaskFromChat?: (title: string) => Promise<void>;
   onCreateChat: (title?: string) => Promise<string>;
   onUpdateChatMessages: (chatId: string, messages: ChatMessage[], title?: string) => Promise<void>;
@@ -124,6 +131,8 @@ export function NotebookChatView({
   onSelectNotebookId,
   onCreateNotebook,
   onUpdateNotebookSources,
+  onDenoteNoteToCourse,
+  onUnlinkNoteFromCourse,
   onUpdateNotebookMessages,
   onUpdateNotebookArtifacts,
   onDeleteNotebook,
@@ -172,6 +181,14 @@ export function NotebookChatView({
   const activeNotebook = useMemo(
     () => notebooks.find((n) => n.id === selectedNotebookId) || notebooks[0] || null,
     [notebooks, selectedNotebookId]
+  );
+
+  const activeNotebookCourse = useMemo(
+    () =>
+      activeNotebook?.linkedCourseId
+        ? courses.find((c) => c.id === activeNotebook.linkedCourseId) || null
+        : null,
+    [activeNotebook?.linkedCourseId, courses]
   );
 
   const activeChat = useMemo(
@@ -232,8 +249,22 @@ export function NotebookChatView({
 
   const handleRemoveSource = async (sourceId: string) => {
     if (!activeNotebook) return;
+    const targetSrc = activeNotebook.sources.find((s) => s.id === sourceId);
     const next = activeNotebook.sources.filter((s) => s.id !== sourceId);
     await onUpdateNotebookSources(activeNotebook.id, next);
+
+    // If removing an auto-synced course note from a Course Notebook, also unlink it from the course
+    if (
+      activeNotebook.linkedCourseId &&
+      targetSrc?.kind === 'note' &&
+      targetSrc.refId &&
+      onUnlinkNoteFromCourse
+    ) {
+      const linkedNote = notes.find((n) => n.id === targetSrc.refId);
+      if (linkedNote && linkedNote.linkedCourseId === activeNotebook.linkedCourseId) {
+        await onUnlinkNoteFromCourse(linkedNote.id);
+      }
+    }
   };
 
   const handleAttachExistingNote = async (note: NoteItem) => {
@@ -251,6 +282,13 @@ export function NotebookChatView({
       },
     ];
     await onUpdateNotebookSources(activeNotebook.id, next);
+    if (
+      activeNotebook.linkedCourseId &&
+      note.linkedCourseId !== activeNotebook.linkedCourseId &&
+      onDenoteNoteToCourse
+    ) {
+      await onDenoteNoteToCourse(note.id, activeNotebook.linkedCourseId);
+    }
   };
 
   const handleAttachCourse = async (course: CourseItem) => {
@@ -905,7 +943,19 @@ export function NotebookChatView({
                 )}
 
                 <div className="space-y-1.5 max-h-72 overflow-y-auto">
-                  {activeNotebook.sources.map((src) => (
+                  {activeNotebook.sources.map((src) => {
+                    const isCourseSyncedNote =
+                      Boolean(activeNotebook.linkedCourseId) &&
+                      src.kind === 'note' &&
+                      Boolean(
+                        src.refId &&
+                          notes.some(
+                            (n) =>
+                              n.id === src.refId &&
+                              n.linkedCourseId === activeNotebook.linkedCourseId
+                          )
+                      );
+                    return (
                     <div
                       key={src.id}
                       className="flex items-start justify-between gap-2 py-1.5 text-xs"
@@ -926,19 +976,27 @@ export function NotebookChatView({
                         </span>
                         <span className="min-w-0">
                           <span className="block text-[#1E221F] truncate">{src.title}</span>
-                          <span className="text-[11px] text-[#5E635C]">{src.kind}</span>
+                          <span className="text-[11px] text-[#5E635C]">
+                            {isCourseSyncedNote ? 'course note · auto-synced' : src.kind}
+                          </span>
                         </span>
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleRemoveSource(src.id)}
+                        title={
+                          isCourseSyncedNote
+                            ? 'Unlink note from course & remove from sources'
+                            : 'Remove source'
+                        }
                         aria-label="Remove source"
                         className="text-[#5E635C] hover:text-[#B03A3A]"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                   {activeNotebook.sources.length === 0 && (
                     <p className="text-xs text-[#5E635C]">
                       Attach notes, courses, or pasted readings to ground Gemini&apos;s answers strictly in your materials.
@@ -962,10 +1020,17 @@ export function NotebookChatView({
             ) : (
               <>
                 <div className="pb-4 border-b border-[#EFEAE0] flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-editorial text-xl font-medium text-[#1E221F]">
-                      {activeNotebook.title}
-                    </h2>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-editorial text-xl font-medium text-[#1E221F]">
+                        {activeNotebook.title}
+                      </h2>
+                      {activeNotebookCourse && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E5EFE9] text-[#2D4A3E] text-[11px] font-medium">
+                          Auto-syncs {activeNotebookCourse.code || activeNotebookCourse.title} Notes
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-[#5E635C]">
                       Answers are grounded strictly in your{' '}
                       <span className="tabular-nums-mono">
@@ -1041,7 +1106,8 @@ export function NotebookChatView({
                                 void onSaveArtifactAsNote(
                                   activeNotebook.title,
                                   m.content,
-                                  'Course Notes'
+                                  'Course Notes',
+                                  activeNotebook.linkedCourseId
                                 )
                               }
                               title="Save as Note"
@@ -1194,7 +1260,8 @@ export function NotebookChatView({
                             void onSaveArtifactAsNote(
                               art.title,
                               art.content || '',
-                              art.kind === 'briefing-outline' ? 'Essays & Drafts' : 'Course Notes'
+                              art.kind === 'briefing-outline' ? 'Essays & Drafts' : 'Course Notes',
+                              activeNotebook.linkedCourseId
                             )
                           }
                           className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2D4A3E] hover:underline whitespace-nowrap"

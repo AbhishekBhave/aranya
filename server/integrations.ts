@@ -1714,10 +1714,16 @@ export function createIntegrationsRouter() {
 
         let content = '';
         if (meta.mimeType === 'application/vnd.google-apps.document') {
-          const exportResp = await fetch(
-            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=text/plain`,
+          let exportResp = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=text/markdown`,
             { headers: { Authorization: `Bearer ${googleToken}` } }
           );
+          if (!exportResp.ok) {
+            exportResp = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=text/plain`,
+              { headers: { Authorization: `Bearer ${googleToken}` } }
+            );
+          }
           if (!exportResp.ok) {
             const text = await exportResp.text();
             res.status(exportResp.status).json({ error: `Drive doc export failed: ${text}` });

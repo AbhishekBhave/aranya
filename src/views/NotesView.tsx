@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RichMarkdown } from '../components/RichMarkdown';
 import {
   ArrowUpRight,
   BookMarked,
+  BookOpen,
   BookOpenCheck,
+  CheckCircle2,
   Columns2,
   Download,
   Eye,
@@ -64,10 +66,16 @@ import {
   ActiveRecallSessionModal,
   type ActiveRecallMethodId,
 } from '../components/dynamics/ActiveRecallSessionModal';
-
-type FolioMode = 'write' | 'split' | 'read';
+import {
+  loadNotesViewPrefs,
+  resolveNoteFolioMode,
+  saveNotesViewPrefs,
+  sortNotesByRecency,
+  type FolioMode,
+} from '../lib/notesPersistence';
 
 interface NotesViewProps {
+  userId?: string;
   showDevanagari: boolean;
   notes: NoteItem[];
   courses: CourseItem[];
@@ -75,10 +83,13 @@ interface NotesViewProps {
   lifeLessons: LifeLesson[];
   driveFiles: DriveFileItem[];
   googleConnected: boolean;
+  focusedNoteId?: string | null;
+  onConsumeFocusedNoteId?: () => void;
   onCreateNote: (input: {
     title: string;
     collection: NoteCollection;
     content?: string;
+    linkedCourseId?: string;
   }) => Promise<string>;
   onCreateNotesBatch: (inputs: CreateNoteInput[]) => Promise<string[]>;
   onUpdateNote: (
@@ -105,9 +116,12 @@ interface NotesViewProps {
     liveTitle: string,
     liveContent: string
   ) => Promise<void>;
+  onOpenCourseNotebook?: (course: CourseItem) => Promise<void>;
+  onNavigateToCourseInStudy?: (courseId: string) => void;
 }
 
 export function NotesView({
+  userId,
   showDevanagari,
   notes,
   courses,
@@ -115,6 +129,8 @@ export function NotesView({
   lifeLessons,
   driveFiles,
   googleConnected,
+  focusedNoteId,
+  onConsumeFocusedNoteId,
   onCreateNote,
   onCreateNotesBatch,
   onUpdateNote,
@@ -123,11 +139,28 @@ export function NotesView({
   onPromoteActionToTask,
   onDistillToLesson,
   onOpenNoteInNotebook,
+  onOpenCourseNotebook,
+  onNavigateToCourseInStudy,
 }: NotesViewProps) {
-  const [collectionFilter, setCollectionFilter] = useState<NoteCollection | 'All'>('All');
+  const initialPrefs = useMemo(() => loadNotesViewPrefs(userId), [userId]);
+  const sortedNotes = useMemo(() => sortNotesByRecency(notes), [notes]);
+
+  const [collectionFilter, setCollectionFilter] = useState<NoteCollection | 'All'>(
+    initialPrefs.collectionFilter
+  );
+  const [courseFilterId, setCourseFilterId] = useState<string>(initialPrefs.courseFilterId);
+  const [perNoteModes, setPerNoteModes] = useState<Record<string, FolioMode>>(
+    initialPrefs.perNoteMode
+  );
   const [search, setSearch] = useState('');
-  const [selectedId, setSelectedId] = useState<string | null>(notes[0]?.id || null);
-  const [folioMode, setFolioMode] = useState<FolioMode>('write');
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialPrefs.selectedNoteId || sortedNotes[0]?.id || null
+  );
+  const [folioMode, setFolioMode] = useState<FolioMode>(() => {
+    const initialTarget =
+      sortedNotes.find((n) => n.id === initialPrefs.selectedNoteId) || sortedNotes[0] || null;
+    return resolveNoteFolioMode(initialTarget, initialPrefs.perNoteMode);
+  });
   const [referenceNoteId, setReferenceNoteId] = useState<string | null>(null);
   const [showDriveDrawer, setShowDriveDrawer] = useState(false);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
@@ -161,76 +194,226 @@ export function NotesView({
   const [draftTitle, setDraftTitle] = useState('');
   const [draftContent, setDraftContent] = useState('');
   const debounceRef = useRef<number | null>(null);
+  const pendingSaveRef = useRef<{ noteId: string; title: string; content: string } | null>(null);
+  const onUpdateNoteRef = useRef(onUpdateNote);
+  onUpdateNoteRef.current = onUpdateNote;
+  const perNoteModesRef = useRef(perNoteModes);
+  perNoteModesRef.current = perNoteModes;
+  const hydratedNoteIdRef = useRef<string | null>(null);
+
+  const validCourseFilterId = useMemo(
+    () => (courseFilterId && courses.some((c) => c.id === courseFilterId) ? courseFilterId : ''),
+    [courseFilterId, courses]
+  );
 
   const filteredNotes = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return notes
+    return sortedNotes
       .filter((n) => collectionFilter === 'All' || n.collection === collectionFilter)
+      .filter((n) => !validCourseFilterId || n.linkedCourseId === validCourseFilterId)
       .filter(
         (n) =>
           !q ||
           n.title.toLowerCase().includes(q) ||
           n.content.toLowerCase().includes(q)
       );
-  }, [notes, collectionFilter, search]);
+  }, [sortedNotes, collectionFilter, validCourseFilterId, search]);
 
   const activeNote = useMemo(
-    () => notes.find((n) => n.id === selectedId) || filteredNotes[0] || null,
-    [notes, selectedId, filteredNotes]
+    () =>
+      (selectedId ? filteredNotes.find((n) => n.id === selectedId) : null) ||
+      (selectedId && !validCourseFilterId && collectionFilter === 'All'
+        ? sortedNotes.find((n) => n.id === selectedId)
+        : null) ||
+      filteredNotes[0] ||
+      null,
+    [sortedNotes, selectedId, filteredNotes, validCourseFilterId, collectionFilter]
+  );
+
+  const activeLinkedCourse = useMemo(
+    () =>
+      activeNote?.linkedCourseId
+        ? courses.find((c) => c.id === activeNote.linkedCourseId) || null
+        : null,
+    [activeNote?.linkedCourseId, courses]
   );
 
   const referenceNote = useMemo(() => {
     if (!referenceNoteId || referenceNoteId === activeNote?.id) return null;
-    return notes.find((n) => n.id === referenceNoteId) || null;
-  }, [notes, referenceNoteId, activeNote?.id]);
+    return sortedNotes.find((n) => n.id === referenceNoteId) || null;
+  }, [sortedNotes, referenceNoteId, activeNote?.id]);
 
-  // Hydrate draft when switching selected note
+  const setModeForNote = useCallback((nextMode: FolioMode, noteId?: string | null) => {
+    setFolioMode(nextMode);
+    if (noteId) {
+      setPerNoteModes((prev) => {
+        if (prev[noteId] === nextMode) return prev;
+        const next = { ...prev, [noteId]: nextMode };
+        perNoteModesRef.current = next;
+        return next;
+      });
+    }
+  }, []);
+
+  const flushPendingAutosave = useCallback(async () => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+    try {
+      await onUpdateNoteRef.current(pending.noteId, {
+        title: pending.title.trim() || 'Untitled Note',
+        content: pending.content,
+      });
+    } catch (err) {
+      console.error('Failed to flush note autosave:', err);
+    } finally {
+      setSaveState('saved');
+    }
+  }, []);
+
+  // Flush any debounced note edits before refresh, tab hide, or view unmount
   useEffect(() => {
-    if (activeNote) {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingAutosave();
+      }
+    };
+    const onUnload = () => {
+      void flushPendingAutosave();
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+      void flushPendingAutosave();
+    };
+  }, [flushPendingAutosave]);
+
+  // Honor external jump-to-note navigation (e.g. clicking a Course Source in Study & Wisdom)
+  useEffect(() => {
+    if (!focusedNoteId) return;
+    const target = sortedNotes.find((n) => n.id === focusedNoteId);
+    if (!target) return;
+    void flushPendingAutosave();
+    setCollectionFilter('All');
+    setCourseFilterId('');
+    setSelectedId(target.id);
+    setModeForNote(resolveNoteFolioMode(target, perNoteModesRef.current), target.id);
+    onConsumeFocusedNoteId?.();
+  }, [focusedNoteId, sortedNotes, flushPendingAutosave, setModeForNote, onConsumeFocusedNoteId]);
+
+  // Persist active note selection, filters, and per-note formatted read/write/split mode across refreshes
+  useEffect(() => {
+    saveNotesViewPrefs(userId, {
+      selectedNoteId: activeNote?.id ?? selectedId,
+      collectionFilter,
+      courseFilterId,
+      perNoteMode: perNoteModes,
+    });
+  }, [userId, activeNote?.id, selectedId, collectionFilter, courseFilterId, perNoteModes]);
+
+  // Hydrate draft & formatted FolioMode when switching notes, and sync external Firestore updates cleanly
+  useEffect(() => {
+    if (!activeNote) {
+      hydratedNoteIdRef.current = null;
+      return;
+    }
+    if (hydratedNoteIdRef.current !== activeNote.id) {
+      hydratedNoteIdRef.current = activeNote.id;
       setDraftTitle(activeNote.title);
       setDraftContent(activeNote.content);
+      setFolioMode(resolveNoteFolioMode(activeNote, perNoteModesRef.current));
       setSaveState('saved');
       setSelectedText('');
       setSlashTrigger(null);
+      return;
     }
-  }, [activeNote?.id]);
+
+    // Same note ID: absorb remote/server Firestore updates only when no local edit is pending
+    if (pendingSaveRef.current?.noteId !== activeNote.id && !formattingMath) {
+      setDraftTitle((prev) => (prev === activeNote.title ? prev : activeNote.title));
+      setDraftContent((prev) => (prev === activeNote.content ? prev : activeNote.content));
+    }
+  }, [activeNote, formattingMath]);
+
+  const handleSelectNote = (noteId: string) => {
+    if (noteId === activeNote?.id) return;
+    void flushPendingAutosave();
+    setSelectedId(noteId);
+    const nextNote = sortedNotes.find((n) => n.id === noteId);
+    if (nextNote) {
+      setFolioMode(resolveNoteFolioMode(nextNote, perNoteModesRef.current));
+    }
+  };
 
   const scheduleAutosave = (noteId: string, nextTitle: string, nextContent: string) => {
     setSaveState('saving');
-    if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    pendingSaveRef.current = { noteId, title: nextTitle, content: nextContent };
+    if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
     debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      const pending = pendingSaveRef.current;
+      if (pending && pending.noteId === noteId) {
+        pendingSaveRef.current = null;
+      }
       void onUpdateNote(noteId, {
         title: nextTitle.trim() || 'Untitled Note',
         content: nextContent,
-      }).finally(() => setSaveState('saved'));
+      })
+        .catch((err) => {
+          setUploadError(
+            err instanceof Error ? err.message : 'Failed to save note changes to cloud.'
+          );
+        })
+        .finally(() => setSaveState('saved'));
     }, 650);
   };
 
   const handleNewNote = async () => {
+    await flushPendingAutosave();
     const col: NoteCollection =
       collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
     const id = await onCreateNote({
       title: 'Untitled Note',
       collection: col,
       content: '',
+      linkedCourseId: validCourseFilterId || undefined,
     });
     setSelectedId(id);
-    setFolioMode('write');
+    setModeForNote('write', id);
   };
 
   const handleFormatNoteEquations = async () => {
     if (!activeNote || !draftContent.trim() || formattingMath) return;
+    // Cancel any pending raw-content debounce so it cannot overwrite formatted equations
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    pendingSaveRef.current = null;
+
+    const targetNoteId = activeNote.id;
+    const sourceContent = draftContent;
+    const sourceTitle = draftTitle.trim() || 'Untitled Note';
+
     setFormattingMath(true);
     setUploadError(null);
     setSaveState('saving');
     try {
-      const result = await formatNoteEquations(draftContent);
+      const result = await formatNoteEquations(sourceContent);
       setDraftContent(result.content);
-      await onUpdateNote(activeNote.id, {
-        title: draftTitle.trim() || 'Untitled Note',
+      await onUpdateNote(targetNoteId, {
+        title: sourceTitle,
         content: result.content,
       });
-      setFolioMode('read');
+      setModeForNote('read', targetNoteId);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Could not format equations in note.');
     } finally {
@@ -266,6 +449,7 @@ export function NotesView({
               title: file.name.replace(/\.[^/.]+$/, '') || 'Uploaded Note',
               collection: col,
               content: (await file.text()).slice(0, 48000),
+              linkedCourseId: validCourseFilterId || undefined,
             };
           }
 
@@ -286,6 +470,7 @@ export function NotesView({
             title: extracted.title,
             collection: col,
             content: extracted.content,
+            linkedCourseId: validCourseFilterId || undefined,
           };
         },
         (done, total) => setImportProgress({ done, total })
@@ -302,7 +487,14 @@ export function NotesView({
       });
 
       if (preparedNotes.length > 0) {
+        await flushPendingAutosave();
         const createdIds = await onCreateNotesBatch(preparedNotes);
+        setPerNoteModes((prev) => {
+          const next = { ...prev };
+          for (const cid of createdIds) next[cid] = 'read';
+          perNoteModesRef.current = next;
+          return next;
+        });
         const lastId = createdIds[createdIds.length - 1];
         if (lastId) {
           setSelectedId(lastId);
@@ -330,14 +522,16 @@ export function NotesView({
     const col: NoteCollection =
       collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
     try {
+      await flushPendingAutosave();
       const exported = await exportDriveDocContent(file.id);
       const id = await onCreateNote({
         title: exported.title || file.name,
         collection: col,
         content: exported.content,
+        linkedCourseId: validCourseFilterId || undefined,
       });
       setSelectedId(id);
-      setFolioMode('read');
+      setModeForNote('read', id);
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Could not import Google Drive doc.');
     } finally {
@@ -402,6 +596,7 @@ export function NotesView({
             title: exported.title || file.name,
             collection: col,
             content: exported.content,
+            linkedCourseId: validCourseFilterId || undefined,
           };
         },
         (done, total) => setDriveImportProgress({ done, total })
@@ -418,7 +613,14 @@ export function NotesView({
       });
 
       if (preparedNotes.length > 0) {
+        await flushPendingAutosave();
         const createdIds = await onCreateNotesBatch(preparedNotes);
+        setPerNoteModes((prev) => {
+          const next = { ...prev };
+          for (const cid of createdIds) next[cid] = 'read';
+          perNoteModesRef.current = next;
+          return next;
+        });
         const lastId = createdIds[createdIds.length - 1];
         if (lastId) {
           setSelectedId(lastId);
@@ -683,7 +885,7 @@ export function NotesView({
         </section>
       )}
 
-      {/* Collection Tabs */}
+      {/* Collection Tabs & Course Denotation Filter */}
       {!zenMode && (
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -703,16 +905,44 @@ export function NotesView({
           ))}
         </div>
 
-        {(referenceNote || sidebarHiddenForSplit) && (
-          <button
-            type="button"
-            onClick={() => setSidebarHiddenForSplit((h) => !h)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#5E635C] hover:text-[#1E221F] bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg"
-          >
-            <PanelLeft className="w-3.5 h-3.5" />
-            {sidebarHiddenForSplit ? 'Show Note Index' : 'Full-Width Folio'}
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {courses.length > 0 && (
+            <div className="inline-flex items-center gap-1.5">
+              <label htmlFor="notes-course-filter" className="text-xs text-[#5E635C] whitespace-nowrap">
+                Course:
+              </label>
+              <select
+                id="notes-course-filter"
+                value={validCourseFilterId}
+                onChange={(e) => setCourseFilterId(e.target.value)}
+                title="Filter notes by course — uploads and imports while filtered auto-connect to that course's sources & notebook"
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                  validCourseFilterId
+                    ? 'bg-[#E5EFE9] border-[#2D4A3E] text-[#2D4A3E]'
+                    : 'bg-[#FFFDF9] border-[#E2DBD0] text-[#1E221F]'
+                }`}
+              >
+                <option value="">All Courses</option>
+                {courses.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.code ? `${c.code} · ${c.title}` : c.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {(referenceNote || sidebarHiddenForSplit) && (
+            <button
+              type="button"
+              onClick={() => setSidebarHiddenForSplit((h) => !h)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#5E635C] hover:text-[#1E221F] bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg"
+            >
+              <PanelLeft className="w-3.5 h-3.5" />
+              {sidebarHiddenForSplit ? 'Show Note Index' : 'Full-Width Folio'}
+            </button>
+          )}
+        </div>
       </div>
       )}
 
@@ -769,17 +999,25 @@ export function NotesView({
                 >
                   <button
                     type="button"
-                    onClick={() => setSelectedId(n.id)}
+                    onClick={() => handleSelectNote(n.id)}
                     className="min-w-0 flex-1 text-left"
                   >
                     <p className="text-sm font-medium text-[#1E221F] truncate">{n.title}</p>
-                    <p className="text-xs text-[#5E635C] mt-0.5 truncate">
-                      {n.collection}
-                      {isPinnedRef ? ' · Reference Leaf' : ''}
-                      {n.driveAttachments.length > 0
-                        ? ` · ${n.driveAttachments.length} Drive doc`
-                        : ''}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                      {n.linkedCourseId && courses.some((c) => c.id === n.linkedCourseId) && (
+                        <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-[#E5EFE9] text-[#2D4A3E] text-[10px] font-semibold">
+                          {courses.find((c) => c.id === n.linkedCourseId)?.code ||
+                            courses.find((c) => c.id === n.linkedCourseId)?.title}
+                        </span>
+                      )}
+                      <span className="text-xs text-[#5E635C] truncate">
+                        {n.collection}
+                        {isPinnedRef ? ' · Reference Leaf' : ''}
+                        {n.driveAttachments.length > 0
+                          ? ` · ${n.driveAttachments.length} Drive doc`
+                          : ''}
+                      </span>
+                    </div>
                     {n.content && (
                       <p className="text-xs text-[#5E635C]/85 mt-1 line-clamp-2">{n.content}</p>
                     )}
@@ -881,16 +1119,23 @@ export function NotesView({
 
                   <select
                     value={activeNote.linkedCourseId || ''}
-                    onChange={(e) =>
-                      void onUpdateNote(activeNote.id, { linkedCourseId: e.target.value })
-                    }
-                    aria-label="Link course"
-                    className="px-2.5 py-1 text-xs bg-[#F7F4EC] border border-[#E2DBD0] rounded-md max-w-[160px]"
+                    onChange={(e) => {
+                      const nextCourseId = e.target.value;
+                      void flushPendingAutosave().then(() =>
+                        onUpdateNote(activeNote.id, { linkedCourseId: nextCourseId })
+                      );
+                    }}
+                    aria-label="Denote note to course"
+                    className={`px-2.5 py-1 text-xs border rounded-md max-w-[190px] font-medium transition-colors ${
+                      activeLinkedCourse
+                        ? 'bg-[#E5EFE9] border-[#2D4A3E] text-[#2D4A3E]'
+                        : 'bg-[#F7F4EC] border-[#E2DBD0] text-[#1E221F]'
+                    }`}
                   >
-                    <option value="">Link Course...</option>
+                    <option value="">Denote to Course...</option>
                     {courses.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.code || c.title}
+                        {c.code ? `${c.code} · ${c.title}` : c.title}
                       </option>
                     ))}
                   </select>
@@ -962,7 +1207,7 @@ export function NotesView({
                         <button
                           key={m.id}
                           type="button"
-                          onClick={() => setFolioMode(m.id)}
+                          onClick={() => setModeForNote(m.id, activeNote.id)}
                           className={`relative inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
                             active ? 'text-[#1E221F]' : 'text-[#5E635C] hover:text-[#1E221F]'
                           }`}
@@ -1020,6 +1265,52 @@ export function NotesView({
                   </button>
                 </div>
               </div>
+
+              {/* Clear Course-to-Sources Live Connection Banner */}
+              {activeLinkedCourse && (
+                <div className="px-3.5 py-2 bg-[#E5EFE9]/75 border border-[#2D4A3E]/25 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[#2D4A3E]">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Auto-synced to{' '}
+                      <strong>
+                        {activeLinkedCourse.code
+                          ? `${activeLinkedCourse.code} · ${activeLinkedCourse.title}`
+                          : activeLinkedCourse.title}
+                      </strong>{' '}
+                      Course Sources &amp; Notebook
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {onNavigateToCourseInStudy && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await flushPendingAutosave();
+                          onNavigateToCourseInStudy(activeLinkedCourse.id);
+                        }}
+                        className="inline-flex items-center gap-1 font-medium text-[#5E635C] hover:text-[#1E221F] hover:underline whitespace-nowrap"
+                      >
+                        <BookOpen className="w-3 h-3" />
+                        Course Sources
+                      </button>
+                    )}
+                    {onOpenCourseNotebook && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await flushPendingAutosave();
+                          await onOpenCourseNotebook(activeLinkedCourse);
+                        }}
+                        className="inline-flex items-center gap-1 font-semibold text-[#2D4A3E] hover:underline whitespace-nowrap"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        Open Course Notebook →
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Title */}
               <input
@@ -1453,10 +1744,9 @@ export function NotesView({
                 title: revTitle.slice(0, 180),
                 collection: activeNote.collection,
                 content: revContent,
+                linkedCourseId: activeNote.linkedCourseId || undefined,
               });
-              if (activeNote.linkedCourseId) {
-                await onUpdateNote(createdId, { linkedCourseId: activeNote.linkedCourseId });
-              }
+              setModeForNote('read', createdId);
             }}
             onClose={() => setStudySession((prev) => ({ ...prev, open: false }))}
           />

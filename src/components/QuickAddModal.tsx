@@ -64,6 +64,7 @@ interface QuickAddModalProps {
     title: string;
     collection: NoteCollection;
     content: string;
+    linkedCourseId?: string;
   }) => Promise<void>;
   onClose: () => void;
 }
@@ -157,6 +158,7 @@ export function QuickAddModal({
           title,
           collection,
           content: notesText,
+          linkedCourseId: linkedCourseId || undefined,
         });
       }
       onClose();
@@ -303,20 +305,39 @@ export function QuickAddModal({
             )}
 
             {kind === 'note' && (
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-[#5E635C] mb-1.5">Collection</label>
-                <select
-                  value={collection}
-                  onChange={(e) => setCollection(e.target.value as NoteCollection)}
-                  className="w-full px-3 py-2 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
-                >
-                  {NOTE_COLLECTIONS.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-[#5E635C] mb-1.5">Collection</label>
+                  <select
+                    value={collection}
+                    onChange={(e) => setCollection(e.target.value as NoteCollection)}
+                    className="w-full px-3 py-2 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
+                  >
+                    {NOTE_COLLECTIONS.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#5E635C] mb-1.5">
+                    Denote to Course (auto-adds to Notebook)
+                  </label>
+                  <select
+                    value={linkedCourseId}
+                    onChange={(e) => setLinkedCourseId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
+                  >
+                    <option value="">None</option>
+                    {courses.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.code ? `${c.code} · ${c.title}` : c.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </>
             )}
 
             {kind === 'block' && (

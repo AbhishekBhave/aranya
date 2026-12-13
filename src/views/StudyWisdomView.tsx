@@ -1,8 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   BookOpen,
   Check,
+  CheckCircle2,
   Download,
+  FileText,
   Pin,
   PinOff,
   Play,
@@ -11,6 +14,7 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   LIFE_PILLARS,
@@ -20,6 +24,7 @@ import {
   type ExternalTask,
   type LifeLesson,
   type LifePillar,
+  type NotebookItem,
   type NoteItem,
 } from '../types/aranya';
 import { getTodayKey, makeSafeId } from '../lib/firestore';
@@ -37,6 +42,9 @@ interface StudyWisdomViewProps {
   courses: CourseItem[];
   lifeLessons: LifeLesson[];
   notes: NoteItem[];
+  notebooks?: NotebookItem[];
+  focusedCourseId?: string | null;
+  onConsumeFocusedCourseId?: () => void;
   canvasCourses: CanvasCourseSummary[];
   canvasTasks: ExternalTask[];
   onCreateCourse: (input: {
@@ -51,6 +59,9 @@ interface StudyWisdomViewProps {
   onDeleteCourse: (courseId: string) => Promise<void>;
   onStartFocusForCourse: (course: CourseItem) => void;
   onOpenCourseNotebook: (course: CourseItem) => Promise<void>;
+  onOpenNoteFromCourse?: (noteId: string) => void;
+  onDenoteNoteToCourse?: (noteId: string, courseId: string) => Promise<void>;
+  onUnlinkNoteFromCourse?: (noteId: string) => Promise<void>;
   onCreateLesson: (input: {
     title: string;
     insight: string;
@@ -68,6 +79,9 @@ export function StudyWisdomView({
   courses,
   lifeLessons,
   notes,
+  notebooks = [],
+  focusedCourseId,
+  onConsumeFocusedCourseId,
   canvasCourses,
   canvasTasks,
   onCreateCourse,
@@ -75,6 +89,9 @@ export function StudyWisdomView({
   onDeleteCourse,
   onStartFocusForCourse,
   onOpenCourseNotebook,
+  onOpenNoteFromCourse,
+  onDenoteNoteToCourse,
+  onUnlinkNoteFromCourse,
   onCreateLesson,
   onReviewLesson,
   onTogglePinLesson,
@@ -104,6 +121,36 @@ export function StudyWisdomView({
   const selectedCourse = useMemo(
     () => courses.find((c) => c.id === selectedCourseId) || courses[0] || null,
     [courses, selectedCourseId]
+  );
+
+  useEffect(() => {
+    if (!focusedCourseId) return;
+    if (courses.some((c) => c.id === focusedCourseId)) {
+      setMode('abhyasa');
+      setSelectedCourseId(focusedCourseId);
+      onConsumeFocusedCourseId?.();
+    }
+  }, [focusedCourseId, courses, onConsumeFocusedCourseId]);
+
+  const selectedCourseNotes = useMemo(
+    () => (selectedCourse ? notes.filter((n) => n.linkedCourseId === selectedCourse.id) : []),
+    [notes, selectedCourse]
+  );
+
+  const selectedCourseNotebook = useMemo(
+    () =>
+      selectedCourse
+        ? notebooks.find((nb) => nb.linkedCourseId === selectedCourse.id) || null
+        : null,
+    [notebooks, selectedCourse]
+  );
+
+  const availableNotesToDenote = useMemo(
+    () =>
+      selectedCourse
+        ? notes.filter((n) => n.linkedCourseId !== selectedCourse.id)
+        : [],
+    [notes, selectedCourse]
   );
 
   const unimportedCanvasCourses = useMemo(() => {
@@ -391,6 +438,7 @@ export function StudyWisdomView({
               <div className="lg:col-span-4 space-y-2">
                 {courses.map((c) => {
                   const doneMods = c.modules.filter((m) => m.completed).length;
+                  const courseSourceCount = notes.filter((n) => n.linkedCourseId === c.id).length;
                   const active = selectedCourse?.id === c.id;
                   return (
                     <button
@@ -409,7 +457,8 @@ export function StudyWisdomView({
                       </p>
                       <p className="font-medium text-sm text-[#1E221F] mt-0.5">{c.title}</p>
                       <p className="text-xs text-[#5E635C] tabular-nums-mono mt-2">
-                        {doneMods} / {c.modules.length} modules ·{' '}
+                        {doneMods} / {c.modules.length} modules · {courseSourceCount} note source
+                        {courseSourceCount === 1 ? '' : 's'} ·{' '}
                         {Math.round((c.studyMinutesLogged / 60) * 10) / 10}h logged
                       </p>
                     </button>
@@ -531,26 +580,155 @@ export function StudyWisdomView({
                     </div>
                   </div>
 
-                  {/* Linked Canvas Assignments & Course Notes */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-4 border-t border-[#EFEAE0]">
-                    <div className="space-y-2">
-                      <h3 className="text-xs font-semibold text-[#5E635C]">Linked Notes</h3>
-                      {notes
-                        .filter((n) => n.linkedCourseId === selectedCourse.id)
-                        .map((n) => (
-                          <div key={n.id} className="text-sm text-[#1E221F] py-1">
-                            {n.title}
+                  {/* Course Sources (Auto-Synced with Denoted Notes & Course Notebook) + Canvas Deadlines */}
+                  <div className="space-y-6 pt-5 border-t border-[#EFEAE0]">
+                    <div className="bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl p-4 sm:p-5 space-y-4">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-xs font-semibold text-[#1E221F] uppercase tracking-wider">
+                              Course Sources ({selectedCourseNotes.length + 1})
+                            </h3>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E5EFE9] text-[#2D4A3E] text-[11px] font-medium">
+                              <CheckCircle2 className="w-3 h-3" />
+                              Auto-synced with Course Notebook
+                            </span>
                           </div>
-                        ))}
-                      {notes.filter((n) => n.linkedCourseId === selectedCourse.id).length === 0 && (
+                          <p className="text-xs text-[#5E635C]">
+                            Every note denoted to{' '}
+                            <strong className="text-[#1E221F]">
+                              {selectedCourse.code || selectedCourse.title}
+                            </strong>{' '}
+                            immediately pops into this course&apos;s sources and grounded Gemini Notebook.
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {onDenoteNoteToCourse && availableNotesToDenote.length > 0 && (
+                            <select
+                              value=""
+                              onChange={(e) => {
+                                const noteId = e.target.value;
+                                if (noteId) {
+                                  void onDenoteNoteToCourse(noteId, selectedCourse.id);
+                                }
+                              }}
+                              aria-label="Connect existing note to course"
+                              className="px-2.5 py-1.5 text-xs font-medium bg-[#FFFDF9] border border-[#E2DBD0] hover:border-[#2D4A3E] text-[#1E221F] rounded-lg max-w-[210px]"
+                            >
+                              <option value="">+ Connect Existing Note...</option>
+                              {availableNotesToDenote.map((n) => (
+                                <option key={n.id} value={n.id}>
+                                  {n.title}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => void onOpenCourseNotebook(selectedCourse)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-lg whitespace-nowrap"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            Open Course Notebook →
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {/* Live Syllabus Grounding Source */}
+                        <div className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-[#1E221F] truncate">
+                              {selectedCourse.code ? `${selectedCourse.code} · ` : ''}
+                              {selectedCourse.title} Syllabus
+                            </p>
+                            <p className="text-[11px] text-[#5E635C] tabular-nums-mono">
+                              Syllabus tracker · {selectedCourse.modules.length} modules
+                            </p>
+                          </div>
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-[#E5EFE9] text-[#2D4A3E] shrink-0">
+                            Synced
+                          </span>
+                        </div>
+
+                        {/* Denoted Course Notes */}
+                        {selectedCourseNotes.map((n) => {
+                          const words = n.content.trim() ? n.content.trim().split(/\s+/).length : 0;
+                          const inNb = selectedCourseNotebook?.sources.some((s) => s.refId === n.id);
+                          return (
+                            <div
+                              key={n.id}
+                              className="group bg-[#FFFDF9] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 transition-colors"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => onOpenNoteFromCourse?.(n.id)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <p className="text-xs font-medium text-[#1E221F] group-hover:text-[#2D4A3E] truncate inline-flex items-center gap-1.5">
+                                  <FileText className="w-3.5 h-3.5 text-[#A84B2F] shrink-0" />
+                                  <span className="truncate">{n.title}</span>
+                                  {onOpenNoteFromCourse && (
+                                    <ArrowUpRight className="w-3 h-3 opacity-0 group-hover:opacity-100 shrink-0" />
+                                  )}
+                                </p>
+                                <p className="text-[11px] text-[#5E635C] tabular-nums-mono">
+                                  {words.toLocaleString()} words ·{' '}
+                                  {inNb ? 'In Course Notebook' : 'Syncing to Notebook…'}
+                                </p>
+                              </button>
+
+                              {onUnlinkNoteFromCourse && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onUnlinkNoteFromCourse(n.id)}
+                                  title="Unlink note from this course"
+                                  aria-label={`Unlink ${n.title} from course`}
+                                  className="p-1 text-[#5E635C] hover:text-[#B03A3A] rounded opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity shrink-0"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {/* Extra Custom / Drive Sources inside the Course Notebook */}
+                        {(selectedCourseNotebook?.sources || [])
+                          .filter((s) => s.kind !== 'course' && s.kind !== 'note')
+                          .map((src) => (
+                            <div
+                              key={src.id}
+                              className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-medium text-[#1E221F] truncate">
+                                  {src.title}
+                                </p>
+                                <p className="text-[11px] text-[#5E635C]">
+                                  Notebook reading ({src.kind})
+                                </p>
+                              </div>
+                              <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-[#EFEAE0] text-[#5E635C] shrink-0">
+                                {src.enabled ? 'Enabled' : 'Muted'}
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+
+                      {selectedCourseNotes.length === 0 && (
                         <p className="text-xs text-[#5E635C]">
-                          Link any Note in the Notes library to this course to see it here.
+                          No notes denoted yet — choose <strong>Denote to Course</strong> on any note in Notes (or use <strong>+ Connect Existing Note</strong> above) and it will automatically populate here and in your Course Notebook.
                         </p>
                       )}
                     </div>
 
                     <div className="space-y-2">
-                      <h3 className="text-xs font-semibold text-[#5E635C]">Canvas Deadlines</h3>
+                      <h3 className="text-xs font-semibold text-[#5E635C] uppercase tracking-wider">
+                        Canvas Deadlines
+                      </h3>
                       {canvasTasks
                         .filter(
                           (t) =>
