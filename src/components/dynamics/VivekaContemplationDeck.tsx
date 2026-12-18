@@ -13,6 +13,13 @@ import type { LifeLesson } from '../../types/aranya';
 import { ARANYA_FLIP_SPRING, TACTILE_TAP } from '../MotionPrimitives';
 import { LotusDivider } from '../SacredMotifs';
 
+const SOURCE_KIND_LABELS: Record<NonNullable<LifeLesson['sourceKind']>, string> = {
+  reflection: 'Reflection',
+  book: 'Book',
+  note: 'Note',
+  experience: 'Experience',
+};
+
 export function computeLessonFreshnessPct(lesson: LifeLesson, todayKey: string): number {
   if (lesson.nextRevisitAt <= todayKey) return 100; // Ready/due for resurfacing
   const targetMs = new Date(`${lesson.nextRevisitAt}T00:00:00`).getTime();
@@ -142,7 +149,7 @@ export function VivekaContemplationDeck({
       {!collapsed && (
         <div className="max-w-2xl mx-auto pt-2 pb-3 space-y-4">
           {/* Tactile Stacked Parchment Depth */}
-          <div className="relative perspective-1000 min-h-[230px]">
+          <div className="relative perspective-1000 h-[290px] sm:h-[310px]">
             {orderedDeck.length > 2 && (
               <div
                 aria-hidden="true"
@@ -160,7 +167,10 @@ export function VivekaContemplationDeck({
             <motion.div
               animate={{ rotateY: flipped ? 180 : 0 }}
               transition={ARANYA_FLIP_SPRING}
-              onClick={() => setFlipped((f) => !f)}
+              onClick={() => {
+                if (typeof window !== 'undefined' && window.getSelection()?.toString()) return;
+                setFlipped((f) => !f);
+              }}
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
@@ -171,25 +181,30 @@ export function VivekaContemplationDeck({
                   ? 'Reflection insight shown — click to flip back to principle'
                   : `Principle: ${activeLesson.title} — click to unfold insight`
               }
-              className="relative w-full min-h-[230px] preserve-3d cursor-pointer select-none focus:outline-none"
+              className="relative w-full h-full preserve-3d cursor-pointer select-none focus:outline-none"
             >
               {/* FRONT FACE: Principle Prompt */}
-              <div className="absolute inset-0 backface-hidden bg-[#FFFDF9] border border-[#E2DBD0] rounded-2xl p-6 sm:p-7 flex flex-col justify-between shadow-[0_6px_24px_rgba(30,34,31,0.05)]">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-2 font-medium text-[#2D4A3E]">
+              <div className="absolute inset-0 backface-hidden bg-[#FFFDF9] border border-[#E2DBD0] rounded-2xl p-6 sm:p-7 flex flex-col justify-between shadow-[0_6px_24px_rgba(30,34,31,0.05)] overflow-hidden">
+                <div className="flex items-center justify-between gap-2 text-xs shrink-0">
+                  <span className="inline-flex flex-wrap items-center gap-1.5 font-medium text-[#2D4A3E]">
                     <span className="px-2 py-0.5 bg-[#E5EFE9] rounded-md">
                       {activeLesson.pillar}
                     </span>
+                    {activeLesson.sourceKind && (
+                      <span className="px-2 py-0.5 bg-[#EFEAE0] text-[#5E635C] rounded-md">
+                        {SOURCE_KIND_LABELS[activeLesson.sourceKind]}
+                      </span>
+                    )}
                     {isDue && (
                       <span className="text-[#A84B2F] font-medium">Due for reflection</span>
                     )}
                   </span>
-                  <span className="tabular-nums-mono text-[#5E635C]">
+                  <span className="tabular-nums-mono text-[#5E635C] shrink-0">
                     Card {safeIdx + 1} / {orderedDeck.length}
                   </span>
                 </div>
 
-                <div className="my-auto py-4 text-center space-y-3">
+                <div className="my-auto py-4 text-center space-y-3 overflow-y-auto">
                   <h3 className="font-editorial text-xl sm:text-2xl font-medium text-[#1E221F] leading-snug max-w-lg mx-auto">
                     {activeLesson.title}
                   </h3>
@@ -198,7 +213,7 @@ export function VivekaContemplationDeck({
                   )}
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-2 shrink-0">
                   <LotusDivider className="max-w-[160px] mx-auto" />
                   <p className="text-[11px] text-center text-[#5E635C] flex items-center justify-center gap-1.5">
                     <RotateCw className="w-3 h-3 text-[#A84B2F]" />
@@ -207,23 +222,33 @@ export function VivekaContemplationDeck({
                 </div>
               </div>
 
-              {/* BACK FACE: Written Insight & Spaced Resurfacing Action */}
-              <div className="absolute inset-0 backface-hidden rotate-y-180 bg-[#FFFDF9] border border-[#2D4A3E]/35 rounded-2xl p-6 sm:p-7 flex flex-col justify-between shadow-[0_8px_28px_rgba(30,34,31,0.07)] overflow-y-auto">
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between text-xs text-[#5E635C]">
-                    <span className="font-semibold text-[#2D4A3E]">
-                      {activeLesson.pillar} · Recorded Insight
-                    </span>
-                    <span className="tabular-nums-mono">
-                      Every {activeLesson.revisitIntervalDays}d
-                    </span>
-                  </div>
+              {/* BACK FACE: Written Insight (Cleanly Scrollable up to 15,000 chars) & Spaced Resurfacing Action */}
+              <div className="absolute inset-0 backface-hidden rotate-y-180 bg-[#FFFDF9] border border-[#2D4A3E]/35 rounded-2xl p-6 sm:p-7 flex flex-col justify-between gap-3 shadow-[0_8px_28px_rgba(30,34,31,0.07)] overflow-hidden">
+                <div className="flex items-center justify-between gap-2 text-xs text-[#5E635C] shrink-0">
+                  <span className="inline-flex flex-wrap items-center gap-1.5 font-semibold text-[#2D4A3E]">
+                    <span>{activeLesson.pillar} · Recorded Insight</span>
+                    {activeLesson.sourceKind && (
+                      <span className="px-2 py-0.5 bg-[#EFEAE0] text-[#5E635C] font-medium rounded-md">
+                        {SOURCE_KIND_LABELS[activeLesson.sourceKind]}
+                      </span>
+                    )}
+                  </span>
+                  <span className="tabular-nums-mono shrink-0">
+                    Every {activeLesson.revisitIntervalDays}d
+                  </span>
+                </div>
+
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  className="flex-1 min-h-0 overflow-y-auto pr-1.5 select-text cursor-text"
+                >
                   <p className="text-sm text-[#1E221F] leading-relaxed whitespace-pre-wrap">
                     {activeLesson.insight}
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#EFEAE0]">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#EFEAE0] shrink-0">
                   <span className="text-[11px] text-[#5E635C] tabular-nums-mono">
                     Next revisit: {activeLesson.nextRevisitAt}
                   </span>

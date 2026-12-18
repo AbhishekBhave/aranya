@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   BookOpen,
   Check,
-  CheckSquare,
   CloudUpload,
   Copy,
   Download,
@@ -14,42 +13,52 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  Pencil,
   Plus,
   Send,
   Sparkles,
   Square,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import type {
-  AiChatThread,
-  ChatMessage,
-  CourseItem,
-  DriveFileItem,
-  ExternalTriageItem,
-  GoalItem,
-  ImageGenerationMode,
-  LifeLesson,
-  NoteCollection,
-  NoteItem,
-  NotebookArtifact,
-  NotebookItem,
-  NotebookSource,
-  TaskItem,
+import {
+  LIMITS,
+  type AiChatThread,
+  type ChatMessage,
+  type CourseItem,
+  type DailyLog,
+  type DriveFileItem,
+  type ExternalTriageItem,
+  type GoalItem,
+  type ImageGenerationMode,
+  type LifeLesson,
+  type NoteCollection,
+  type NoteItem,
+  type NotebookArtifact,
+  type NotebookItem,
+  type NotebookSource,
+  type ProjectItem,
+  type ProposedWorkspaceAction,
+  type TaskItem,
 } from '../types/aranya';
 import { makeSafeId } from '../lib/firestore';
 import {
   exportDriveDocContent,
+  extractNoteFromFile,
   generateNotebookStudioArtifact,
   searchDriveFiles,
   streamGeminiChat,
   streamNotebookQuery,
   syncNotebookDocToDrive,
 } from '../lib/api';
+import { buildWorkspaceKnowledgeDigest } from '../lib/workspaceDigest';
 import { ARANYA_EASE, ARANYA_SPRING } from '../components/MotionPrimitives';
 import { RichMarkdown } from '../components/RichMarkdown';
-import { SutraSynthesisLoom } from '../components/dynamics/SutraSynthesisLoom';
 import { FlashcardStage3D } from '../components/dynamics/FlashcardStage3D';
+import { NotebookCitationPreviewModal } from '../components/NotebookCitationPreviewModal';
+import { ChatActionProposalCard } from '../components/ChatActionProposalCard';
 
 const IMAGE_MODE_META: Record<
   ImageGenerationMode,
@@ -78,15 +87,51 @@ function nextImageMode(mode: ImageGenerationMode): ImageGenerationMode {
   return 'auto';
 }
 
+function extractClaimContext(markdown: string, citedTitle: string): string {
+  if (!markdown) return '';
+  const needle = citedTitle.trim().toLowerCase();
+  if (!needle) return markdown.slice(0, 600);
+  const paragraphs = markdown.split(/\n{2,}/);
+  const match = paragraphs.find((p) => p.toLowerCase().includes(needle));
+  if (match) return match.slice(0, 900);
+  const line = markdown.split('\n').find((l) => l.toLowerCase().includes(needle));
+  return (line || markdown).slice(0, 700);
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function isSupportedSourceFile(file: File): boolean {
+  const lower = file.name.toLowerCase();
+  return (
+    lower.endsWith('.pdf') ||
+    lower.endsWith('.docx') ||
+    lower.endsWith('.md') ||
+    lower.endsWith('.txt') ||
+    file.type === 'application/pdf' ||
+    file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    file.type.startsWith('text/')
+  );
+}
+
 interface NotebookChatViewProps {
   showDevanagari: boolean;
   notebooks: NotebookItem[];
   aiChats: AiChatThread[];
   notes: NoteItem[];
   courses: CourseItem[];
+  projects?: ProjectItem[];
   lifeLessons: LifeLesson[];
   goals: GoalItem[];
   tasks: TaskItem[];
+  dailyLogs?: DailyLog[];
   sankalpaIds: string[];
   externalTriage: ExternalTriageItem[];
   driveFiles: DriveFileItem[];
@@ -94,6 +139,7 @@ interface NotebookChatViewProps {
   selectedNotebookId: string | null;
   onSelectNotebookId: (id: string | null) => void;
   onCreateNotebook: (title: string) => Promise<string>;
+  onRenameNotebook?: (notebookId: string, title: string) => Promise<void>;
   onUpdateNotebookSources: (notebookId: string, sources: NotebookSource[]) => Promise<void>;
   onDenoteNoteToCourse?: (noteId: string, courseId: string) => Promise<void>;
   onUnlinkNoteFromCourse?: (noteId: string) => Promise<void>;
@@ -105,12 +151,19 @@ interface NotebookChatViewProps {
     content: string,
     collection: NoteCollection,
     linkedCourseId?: string
-  ) => Promise<void>;
+  ) => Promise<string | void>;
+  onOpenNoteFromCitation?: (noteId: string) => void;
+  onExportFlashcardsToStudyDeck?: (params: {
+    notebook: NotebookItem;
+    artifact: NotebookArtifact;
+  }) => Promise<void>;
   onCreateTaskFromChat?: (title: string) => Promise<void>;
   onCreateChat: (title?: string) => Promise<string>;
+  onRenameChat?: (chatId: string, title: string) => Promise<void>;
   onUpdateChatMessages: (chatId: string, messages: ChatMessage[], title?: string) => Promise<void>;
   onToggleChatContext: (chatId: string, include: boolean) => Promise<void>;
   onDeleteChat: (chatId: string) => Promise<void>;
+  onApplyProposedAction?: (action: ProposedWorkspaceAction) => Promise<void>;
   onNotify: (msg: string, tone?: 'default' | 'success' | 'error') => void;
 }
 
@@ -120,9 +173,11 @@ export function NotebookChatView({
   aiChats,
   notes,
   courses,
+  projects,
   lifeLessons,
   goals,
   tasks,
+  dailyLogs,
   sankalpaIds,
   externalTriage,
   driveFiles,
@@ -130,6 +185,7 @@ export function NotebookChatView({
   selectedNotebookId,
   onSelectNotebookId,
   onCreateNotebook,
+  onRenameNotebook,
   onUpdateNotebookSources,
   onDenoteNoteToCourse,
   onUnlinkNoteFromCourse,
@@ -137,26 +193,41 @@ export function NotebookChatView({
   onUpdateNotebookArtifacts,
   onDeleteNotebook,
   onSaveArtifactAsNote,
-  onCreateTaskFromChat,
+  onOpenNoteFromCitation,
+  onExportFlashcardsToStudyDeck,
   onCreateChat,
+  onRenameChat,
   onUpdateChatMessages,
   onToggleChatContext,
   onDeleteChat,
+  onApplyProposedAction,
   onNotify,
 }: NotebookChatViewProps) {
   const [studioMode, setStudioMode] = useState<'notebook' | 'chat'>('notebook');
 
   // --- Notebook State ---
   const [newNotebookTitle, setNewNotebookTitle] = useState('');
+  const [editingNotebookId, setEditingNotebookId] = useState<string | null>(null);
+  const [editingNotebookTitle, setEditingNotebookTitle] = useState('');
   const [showAddSource, setShowAddSource] = useState(false);
   const [customSourceTitle, setCustomSourceTitle] = useState('');
   const [customSourceText, setCustomSourceText] = useState('');
+  const [saveDroppedToCourseNotes, setSaveDroppedToCourseNotes] = useState(false);
+  const [isDraggingSourceFile, setIsDraggingSourceFile] = useState(false);
+  const [uploadingSourceFile, setUploadingSourceFile] = useState(false);
   const [nbQuestion, setNbQuestion] = useState('');
   const [nbStreamingText, setNbStreamingText] = useState('');
   const [nbStatus, setNbStatus] = useState('');
   const [nbImageMode, setNbImageMode] = useState<ImageGenerationMode>('auto');
   const [nbBusy, setNbBusy] = useState(false);
+  const [studioDrawerOpen, setStudioDrawerOpen] = useState(false);
   const [studioGenerating, setStudioGenerating] = useState<string | null>(null);
+  const [exportingDeckArtifactId, setExportingDeckArtifactId] = useState<string | null>(null);
+  const [exportedDeckArtifactIds, setExportedDeckArtifactIds] = useState<string[]>([]);
+  const [citationPreview, setCitationPreview] = useState<{
+    title: string;
+    claimContext?: string;
+  } | null>(null);
   const [syncingDriveNb, setSyncingDriveNb] = useState(false);
   const [syncedDriveUrl, setSyncedDriveUrl] = useState<string | null>(null);
   const [importingDriveSrcId, setImportingDriveSrcId] = useState<string | null>(null);
@@ -164,11 +235,18 @@ export function NotebookChatView({
   const [nbDriveResults, setNbDriveResults] = useState<DriveFileItem[] | null>(null);
   const [searchingNbDrive, setSearchingNbDrive] = useState(false);
   const nbAbortRef = useRef<AbortController | null>(null);
+  const nbScrollRef = useRef<HTMLDivElement | null>(null);
+  const sourceFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // --- Chat State ---
   const [selectedChatId, setSelectedChatId] = useState<string | null>(aiChats[0]?.id || null);
+  const [editingChatId, setEditingChatId] = useState<string | null>(null);
+  const [editingChatTitle, setEditingChatTitle] = useState('');
   const [chatInput, setChatInput] = useState('');
   const [chatStreamingText, setChatStreamingText] = useState('');
+  const [chatStreamingProposedActions, setChatStreamingProposedActions] = useState<
+    ProposedWorkspaceAction[]
+  >([]);
   const [chatStatus, setChatStatus] = useState('');
   const [chatImageMode, setChatImageMode] = useState<ImageGenerationMode>('auto');
   const [chatBusy, setChatBusy] = useState(false);
@@ -231,12 +309,66 @@ export function NotebookChatView({
     ].join('\n\n');
   }, [sankalpaIds, tasks, goals, courses, externalTriage]);
 
+  const workspaceDigest = useMemo(
+    () =>
+      buildWorkspaceKnowledgeDigest({
+        sankalpaIds,
+        tasks,
+        goals,
+        courses,
+        projects,
+        lifeLessons,
+        notes,
+        dailyLogs,
+      }),
+    [sankalpaIds, tasks, goals, courses, projects, lifeLessons, notes, dailyLogs]
+  );
+
+  useEffect(() => {
+    if (!studioDrawerOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && window.innerWidth < 1024) {
+        setStudioDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [studioDrawerOpen]);
+
   const handleCreateNotebookSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newNotebookTitle.trim()) return;
     const id = await onCreateNotebook(newNotebookTitle.trim());
     onSelectNotebookId(id);
     setNewNotebookTitle('');
+  };
+
+  const handleCommitNotebookRename = async (notebookId: string) => {
+    const trimmed = editingNotebookTitle.trim();
+    setEditingNotebookId(null);
+    if (!trimmed || !onRenameNotebook) return;
+    const current = notebooks.find((n) => n.id === notebookId);
+    if (current && current.title === trimmed) return;
+    try {
+      await onRenameNotebook(notebookId, trimmed);
+      onNotify('Notebook renamed.', 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not rename notebook', 'error');
+    }
+  };
+
+  const handleCommitChatRename = async (chatId: string) => {
+    const trimmed = editingChatTitle.trim();
+    setEditingChatId(null);
+    if (!trimmed || !onRenameChat) return;
+    const current = aiChats.find((c) => c.id === chatId);
+    if (current && current.title === trimmed) return;
+    try {
+      await onRenameChat(chatId, trimmed);
+      onNotify('Thread renamed.', 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not rename thread', 'error');
+    }
   };
 
   const handleToggleSource = async (sourceId: string) => {
@@ -343,7 +475,7 @@ export function NotebookChatView({
         id: makeSafeId('src'),
         kind: 'custom',
         title: customSourceTitle.trim().slice(0, 120),
-        content: customSourceText.trim().slice(0, 8000),
+        content: customSourceText.trim().slice(0, LIMITS.NOTEBOOK_CUSTOM_SOURCE_MAX),
         enabled: true,
       },
     ];
@@ -353,6 +485,135 @@ export function NotebookChatView({
     setShowAddSource(false);
   };
 
+  const handleSourceFilesUpload = async (fileList: FileList | File[]) => {
+    if (!activeNotebook || uploadingSourceFile) return;
+    const files = Array.from(fileList).filter(isSupportedSourceFile);
+    if (files.length === 0) {
+      onNotify('Please choose .pdf, .docx, .md, or .txt files.', 'error');
+      return;
+    }
+
+    const remainingSlots = LIMITS.MAX_NOTEBOOK_SOURCES - activeNotebook.sources.length;
+    if (remainingSlots <= 0) {
+      onNotify(`Source limit (${LIMITS.MAX_NOTEBOOK_SOURCES}) reached for this notebook.`, 'error');
+      return;
+    }
+
+    const batch = files.slice(0, remainingSlots);
+    setUploadingSourceFile(true);
+
+    try {
+      const customSourcesToAdd: NotebookSource[] = [];
+      const noteSourcesToAdd: NotebookSource[] = [];
+      const failedNames: string[] = [];
+      let savedNotesCount = 0;
+
+      for (const file of batch) {
+        try {
+          const lower = file.name.toLowerCase();
+          const isPlainText =
+            file.type.startsWith('text/') ||
+            lower.endsWith('.md') ||
+            lower.endsWith('.txt');
+
+          let extractedTitle = file.name.replace(/\.[^/.]+$/, '') || 'Uploaded Source';
+          let extractedContent = '';
+
+          if (isPlainText) {
+            extractedContent = (await file.text()).trim();
+          } else {
+            const buffer = await file.arrayBuffer();
+            const base64Data = arrayBufferToBase64(buffer);
+            const extracted = await extractNoteFromFile({
+              filename: file.name,
+              mimeType: file.type || 'application/octet-stream',
+              base64Data,
+            });
+            extractedTitle = extracted.title || extractedTitle;
+            extractedContent = (extracted.content || '').trim();
+          }
+
+          if (!extractedContent) {
+            failedNames.push(file.name);
+            continue;
+          }
+
+          if (saveDroppedToCourseNotes && activeNotebook.linkedCourseId) {
+            const maybeNoteId = await onSaveArtifactAsNote(
+              extractedTitle.slice(0, LIMITS.NOTE_TITLE_MAX),
+              extractedContent.slice(0, LIMITS.NOTE_CONTENT_MAX),
+              'Course Notes',
+              activeNotebook.linkedCourseId
+            );
+            savedNotesCount++;
+            if (typeof maybeNoteId === 'string' && maybeNoteId) {
+              noteSourcesToAdd.push({
+                id: makeSafeId('src'),
+                kind: 'note',
+                refId: maybeNoteId,
+                title: extractedTitle.slice(0, 120),
+                content: extractedContent.slice(0, LIMITS.NOTEBOOK_CUSTOM_SOURCE_MAX),
+                enabled: true,
+              });
+            }
+          } else {
+            customSourcesToAdd.push({
+              id: makeSafeId('src'),
+              kind: 'custom',
+              title: extractedTitle.slice(0, 120),
+              content: extractedContent.slice(0, LIMITS.NOTEBOOK_CUSTOM_SOURCE_MAX),
+              enabled: true,
+            });
+          }
+        } catch {
+          failedNames.push(file.name);
+        }
+      }
+
+      const toAppend = [...customSourcesToAdd, ...noteSourcesToAdd].filter(
+        (candidate) =>
+          !candidate.refId || !activeNotebook.sources.some((s) => s.refId === candidate.refId)
+      );
+
+      if (toAppend.length > 0) {
+        await onUpdateNotebookSources(activeNotebook.id, [
+          ...activeNotebook.sources,
+          ...toAppend,
+        ]);
+      }
+
+      const addedCount = customSourcesToAdd.length + savedNotesCount;
+      if (addedCount > 0 && failedNames.length === 0) {
+        onNotify(
+          `Added ${addedCount} ${addedCount === 1 ? 'source' : 'sources'}${
+            savedNotesCount > 0 ? ' and saved to Course Notes' : ''
+          }.`,
+          'success'
+        );
+      } else if (failedNames.length > 0) {
+        onNotify(
+          `Added ${addedCount} of ${batch.length} files. Failed: ${failedNames.join(', ')}`,
+          'error'
+        );
+      }
+    } finally {
+      setUploadingSourceFile(false);
+      if (sourceFileInputRef.current) {
+        sourceFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  // Auto-scroll Notebook Q&A stream smoothly near bottom
+  useEffect(() => {
+    const el = nbScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 160) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [activeNotebook?.messages.length, nbStreamingText]);
+
   // Auto-scroll chat to bottom when messages or streaming text update
   useEffect(() => {
     const el = chatScrollRef.current;
@@ -361,7 +622,7 @@ export function NotebookChatView({
     if (distanceFromBottom < 140) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeChat?.messages.length, chatStreamingText]);
+  }, [activeChat?.messages.length, chatStreamingText, chatStreamingProposedActions.length]);
 
   // Auto-resize interactive chat bar textarea
   useEffect(() => {
@@ -401,7 +662,10 @@ export function NotebookChatView({
           kind: 'custom',
           refId: file.id,
           title: exported.title || file.name,
-          content: exported.content || '(Empty Drive doc)',
+          content: (exported.content || '(Empty Drive doc)').slice(
+            0,
+            LIMITS.NOTEBOOK_CUSTOM_SOURCE_MAX
+          ),
           enabled: true,
         },
       ];
@@ -456,6 +720,20 @@ export function NotebookChatView({
       onNotify('Could not copy to clipboard', 'error');
     }
   };
+
+  const handleDeleteNotebookMessage = async (messageId: string) => {
+    if (!activeNotebook) return;
+    const next = activeNotebook.messages.filter((m) => m.id !== messageId);
+    await onUpdateNotebookMessages(activeNotebook.id, next);
+  };
+
+  const handleDeleteNotebookArtifact = async (artifactId: string) => {
+    if (!activeNotebook) return;
+    const next = activeNotebook.artifacts.filter((a) => a.id !== artifactId);
+    await onUpdateNotebookArtifacts(activeNotebook.id, next);
+    onNotify('Artifact removed.');
+  };
+
   const handleAskNotebook = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeNotebook || !nbQuestion.trim() || nbBusy) return;
@@ -561,7 +839,95 @@ export function NotebookChatView({
     }
   };
 
-  // --- Aranya Companion Chat Handler ---
+  const handleExportArtifactToStudyDeck = async (artifact: NotebookArtifact) => {
+    if (!activeNotebook || !onExportFlashcardsToStudyDeck || exportingDeckArtifactId) return;
+    setExportingDeckArtifactId(artifact.id);
+    try {
+      await onExportFlashcardsToStudyDeck({ notebook: activeNotebook, artifact });
+      setExportedDeckArtifactIds((prev) =>
+        prev.includes(artifact.id) ? prev : [...prev, artifact.id]
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Could not push flashcards to Study Deck',
+        'error'
+      );
+    } finally {
+      setExportingDeckArtifactId(null);
+    }
+  };
+
+  // --- Aranya Companion Chat Handlers ---
+  const handleDeleteChatMessage = async (messageId: string) => {
+    if (!activeChat) return;
+    const next = activeChat.messages.filter((m) => m.id !== messageId);
+    await onUpdateChatMessages(activeChat.id, next, activeChat.title);
+  };
+
+  const handleApplyMessageAction = async (
+    messageId: string,
+    action: ProposedWorkspaceAction
+  ) => {
+    if (!activeChat || !onApplyProposedAction) {
+      onNotify('Action handler is unavailable right now.', 'error');
+      return;
+    }
+    try {
+      await onApplyProposedAction(action);
+      const updatedMessages = activeChat.messages.map((msg) => {
+        if (msg.id !== messageId || !msg.proposedActions) return msg;
+        return {
+          ...msg,
+          proposedActions: msg.proposedActions.map((a) =>
+            a.id === action.id ? { ...a, applied: true } : a
+          ),
+        };
+      });
+      await onUpdateChatMessages(activeChat.id, updatedMessages, activeChat.title);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not apply action', 'error');
+    }
+  };
+
+  const handleApplyAllMessageActions = async (
+    messageId: string,
+    actionsToApply: ProposedWorkspaceAction[]
+  ) => {
+    if (!activeChat || !onApplyProposedAction) {
+      onNotify('Action handler is unavailable right now.', 'error');
+      return;
+    }
+    const succeededIds = new Set<string>();
+    let firstError: string | null = null;
+    for (const action of actionsToApply) {
+      try {
+        await onApplyProposedAction(action);
+        succeededIds.add(action.id);
+      } catch (err) {
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : 'Could not apply action';
+        }
+      }
+    }
+
+    if (succeededIds.size > 0) {
+      const updatedMessages = activeChat.messages.map((msg) => {
+        if (msg.id !== messageId || !msg.proposedActions) return msg;
+        return {
+          ...msg,
+          proposedActions: msg.proposedActions.map((a) =>
+            succeededIds.has(a.id) ? { ...a, applied: true } : a
+          ),
+        };
+      });
+      await onUpdateChatMessages(activeChat.id, updatedMessages, activeChat.title);
+    }
+
+    if (firstError) {
+      onNotify(firstError, 'error');
+    }
+  };
+
   const handleSendChat = async (
     promptOverride?: string,
     imageModeOverride?: ImageGenerationMode
@@ -589,15 +955,17 @@ export function NotebookChatView({
       createdAtIso: new Date().toISOString(),
     };
     const nextWithUser = [...chat.messages, userMsg];
-    const nextTitle =
-      chat.messages.length === 0 ? text.slice(0, 70) : chat.title;
+    const nextTitle = chat.messages.length === 0 ? text.slice(0, 70) : chat.title;
 
     setChatInput('');
     setChatBusy(true);
     setChatStreamingText('');
+    setChatStreamingProposedActions([]);
     setChatStatus('');
     const controller = new AbortController();
     chatAbortRef.current = controller;
+
+    let collectedActions: ProposedWorkspaceAction[] = [];
 
     try {
       await onUpdateChatMessages(chat.id, nextWithUser, nextTitle);
@@ -605,9 +973,8 @@ export function NotebookChatView({
         {
           history: chat.messages.map((m) => ({ role: m.role, content: m.content })),
           message: text,
-          workspaceContext: chat.includeWorkspaceContext
-            ? workspaceContextSnapshot
-            : undefined,
+          workspaceContext: chat.includeWorkspaceContext ? workspaceContextSnapshot : undefined,
+          workspaceDigest: chat.includeWorkspaceContext ? workspaceDigest : undefined,
           imageMode: imageModeOverride ?? chatImageMode,
         },
         (acc) => {
@@ -615,7 +982,17 @@ export function NotebookChatView({
           setChatStreamingText(acc);
         },
         controller.signal,
-        (status) => setChatStatus(status)
+        (status) => setChatStatus(status),
+        (incoming) => {
+          const merged = [...collectedActions];
+          for (const act of incoming) {
+            if (!merged.some((existing) => existing.id === act.id)) {
+              merged.push(act);
+            }
+          }
+          collectedActions = merged;
+          setChatStreamingProposedActions(merged);
+        }
       );
 
       const assistantMsg: ChatMessage = {
@@ -623,6 +1000,7 @@ export function NotebookChatView({
         role: 'assistant',
         content: reply || 'No response generated.',
         createdAtIso: new Date().toISOString(),
+        ...(collectedActions.length > 0 ? { proposedActions: collectedActions } : {}),
       };
       await onUpdateChatMessages(chat.id, [...nextWithUser, assistantMsg], nextTitle);
     } catch (err) {
@@ -632,18 +1010,179 @@ export function NotebookChatView({
     } finally {
       chatAbortRef.current = null;
       setChatStreamingText('');
+      setChatStreamingProposedActions([]);
       setChatStatus('');
       setChatBusy(false);
     }
   };
 
+  const renderStudioDrawerBody = () => {
+    if (!activeNotebook) return null;
+    return (
+      <>
+        <div className="flex items-start justify-between gap-3 shrink-0">
+          <div className="space-y-0.5">
+            <h3 className="font-editorial text-lg font-medium text-[#1E221F]">
+              Notebook Studio
+            </h3>
+            <p className="text-xs text-[#5E635C]">
+              Synthesize enabled sources into structured study outputs
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStudioDrawerOpen(false)}
+            aria-label="Close Studio drawer"
+            className="p-1.5 rounded-lg text-[#5E635C] hover:text-[#1E221F] hover:bg-[#EFEAE0] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D4A3E]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 shrink-0">
+          {(
+            [
+              { id: 'study-guide', label: 'Generate Study Guide & Equations', icon: Sparkles },
+              { id: 'briefing-outline', label: 'Generate Essay / Briefing Outline', icon: Sparkles },
+              { id: 'flashcards', label: 'Generate Active-Recall Flashcards', icon: Sparkles },
+              { id: 'visual-diagram', label: 'Generate Visual Concept Diagram', icon: ImageIcon },
+            ] as const
+          ).map((btn) => {
+            const Icon = btn.icon;
+            return (
+              <button
+                key={btn.id}
+                type="button"
+                disabled={!activeNotebook || Boolean(studioGenerating)}
+                onClick={() => void handleRunStudioGenerator(btn.id)}
+                className="w-full text-left flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-[#1E221F] bg-[#F7F4EC] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-lg transition-colors disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D4A3E]"
+              >
+                <span className="flex items-center gap-2">
+                  <Icon
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      btn.id === 'visual-diagram' ? 'text-[#A84B2F]' : 'text-[#2D4A3E]'
+                    }`}
+                  />
+                  <span>{btn.label}</span>
+                </span>
+                {studioGenerating === btn.id && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Generated Artifacts */}
+        {activeNotebook.artifacts.length > 0 ? (
+          <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pt-3 border-t border-[#EFEAE0] pr-1">
+            {activeNotebook.artifacts.map((art) => {
+              const isExporting = exportingDeckArtifactId === art.id;
+              const wasExported = exportedDeckArtifactIds.includes(art.id);
+              return (
+                <div
+                  key={art.id}
+                  className="p-4 bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#1E221F] break-words">
+                        {art.title}
+                      </p>
+                      <p className="text-[11px] text-[#5E635C] tabular-nums-mono">
+                        {art.kind} · {art.createdAtIso.slice(0, 10)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {art.content && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onSaveArtifactAsNote(
+                              art.title,
+                              art.content || '',
+                              art.kind === 'briefing-outline' ? 'Essays & Drafts' : 'Course Notes',
+                              activeNotebook.linkedCourseId
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2D4A3E] hover:underline whitespace-nowrap"
+                        >
+                          <FilePlus2 className="w-3 h-3" />
+                          Save Note
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteNotebookArtifact(art.id)}
+                        aria-label="Delete artifact"
+                        title="Delete artifact"
+                        className="p-1 rounded text-[#5E635C] hover:text-[#B03A3A] hover:bg-[#EFEAE0] transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {art.kind === 'flashcards' && art.flashcards ? (
+                    <div className="space-y-3">
+                      <FlashcardStage3D cards={art.flashcards} />
+                      {onExportFlashcardsToStudyDeck && art.flashcards.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={isExporting}
+                          onClick={() => void handleExportArtifactToStudyDeck(art)}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-[background-color,transform] active:scale-[0.96] disabled:opacity-50 bg-[#E5EFE9] text-[#2D4A3E] hover:bg-[#D5E6DC] border-[#2D4A3E]/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D4A3E]"
+                        >
+                          {isExporting ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : wasExported ? (
+                            <Check className="w-3.5 h-3.5 text-[#2E6F40]" />
+                          ) : (
+                            <BookOpen className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {wasExported
+                              ? 'Pushed to Study Deck (SM-2)'
+                              : 'Push to Study Deck (SM-2)'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="max-h-96 overflow-y-auto pr-1">
+                      <RichMarkdown
+                        className="text-xs text-[#1E221F]"
+                        onCitationClick={(title) =>
+                          setCitationPreview({
+                            title,
+                            claimContext: extractClaimContext(art.content || '', title),
+                          })
+                        }
+                      >
+                        {art.content || ''}
+                      </RichMarkdown>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex-1 flex items-center justify-center text-center py-8 border-t border-[#EFEAE0]">
+            <p className="text-xs text-[#5E635C] max-w-[26ch]">
+              Generate a study guide, outline, flashcards, or visual diagram from your enabled sources.
+            </p>
+          </div>
+        )}
+      </>
+    );
+  };
+
   return (
-    <div className="space-y-6 pb-12">
+    <div className="space-y-6 pb-8">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs text-[#5E635C]">
-            <span>Gemini Grounded Study Notebooks & Companion Chat</span>
+            <span>Gemini Grounded Study Notebooks &amp; Companion Chat</span>
             {showDevanagari && (
               <>
                 <span aria-hidden="true">·</span>
@@ -652,7 +1191,7 @@ export function NotebookChatView({
             )}
           </div>
           <h1 className="font-editorial text-3xl font-medium text-[#1E221F]">
-            Notebook & Chat
+            Notebook &amp; Chat
           </h1>
         </div>
 
@@ -694,37 +1233,9 @@ export function NotebookChatView({
         </div>
       </div>
 
-      {/* Interactive Sutra Source-Grounding Loom & Live Workspace Context Conduit */}
-      <SutraSynthesisLoom
-        mode={studioMode}
-        showDevanagari={showDevanagari}
-        notebook={activeNotebook}
-        isNotebookSynthesizing={nbBusy || Boolean(studioGenerating)}
-        onToggleSource={(srcId) => void handleToggleSource(srcId)}
-        onSetAllSources={(next) => {
-          if (activeNotebook) void onUpdateNotebookSources(activeNotebook.id, next);
-        }}
-        onOpenAddSource={() => setShowAddSource(true)}
-        includeWorkspaceContext={activeChat?.includeWorkspaceContext ?? true}
-        isChatSynthesizing={chatBusy}
-        counts={{
-          sankalpas: sankalpaIds.length,
-          openTasks: tasks.filter((t) => t.status === 'todo').length,
-          activeGoals: goals.filter((g) => g.status === 'active').length,
-          courses: courses.length,
-          triage: externalTriage.length,
-        }}
-        onToggleWorkspaceContext={
-          activeChat
-            ? () => void onToggleChatContext(activeChat.id, !activeChat.includeWorkspaceContext)
-            : undefined
-        }
-        onQuickDomainPrompt={(prompt) => void handleSendChat(prompt)}
-      />
-
       {/* MODE 1: GEMINI GROUNDED RESEARCH NOTEBOOKS */}
       {studioMode === 'notebook' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch min-h-[72vh]">
           {/* Left Rail: Notebooks & Sources */}
           <aside className="lg:col-span-3 space-y-4">
             {/* Notebook Selector */}
@@ -748,31 +1259,91 @@ export function NotebookChatView({
                 </button>
               </form>
 
-              <div className="space-y-1 max-h-48 overflow-y-auto">
+              <div className="space-y-1 max-h-52 overflow-y-auto">
                 {notebooks.map((nb) => {
                   const selected = activeNotebook?.id === nb.id;
+                  const isEditing = editingNotebookId === nb.id;
                   return (
                     <div
                       key={nb.id}
-                      className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors ${
-                        selected ? 'bg-[#E5EFE9] text-[#1E221F] font-medium' : 'hover:bg-[#F7F4EC] text-[#5E635C]'
+                      className={`group/nb flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg text-xs transition-colors ${
+                        selected
+                          ? 'bg-[#E5EFE9] text-[#1E221F] font-medium'
+                          : 'hover:bg-[#F7F4EC] text-[#5E635C]'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => onSelectNotebookId(nb.id)}
-                        className="truncate text-left flex-1"
-                      >
-                        {nb.title}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void onDeleteNotebook(nb.id)}
-                        aria-label="Delete notebook"
-                        className="text-[#5E635C] hover:text-[#B03A3A]"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
+                      {isEditing ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleCommitNotebookRename(nb.id);
+                          }}
+                          className="flex items-center gap-1 flex-1 min-w-0"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingNotebookTitle}
+                            onChange={(e) => setEditingNotebookTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                setEditingNotebookId(null);
+                              }
+                            }}
+                            aria-label="Notebook title"
+                            className="flex-1 min-w-0 px-1.5 py-0.5 text-xs bg-[#FFFDF9] border border-[#2D4A3E] rounded focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Save notebook name"
+                            className="p-0.5 text-[#2D4A3E] hover:text-[#223A30]"
+                          >
+                            <Check className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingNotebookId(null)}
+                            aria-label="Cancel rename"
+                            className="p-0.5 text-[#5E635C] hover:text-[#1E221F]"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onSelectNotebookId(nb.id)}
+                            className="truncate text-left flex-1"
+                          >
+                            {nb.title}
+                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {onRenameNotebook && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingNotebookId(nb.id);
+                                  setEditingNotebookTitle(nb.title);
+                                }}
+                                aria-label="Rename notebook"
+                                title="Rename notebook"
+                                className="opacity-0 group-hover/nb:opacity-100 focus:opacity-100 p-0.5 text-[#5E635C] hover:text-[#2D4A3E] transition-opacity"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteNotebook(nb.id)}
+                              aria-label="Delete notebook"
+                              className="p-0.5 text-[#5E635C] hover:text-[#B03A3A]"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
                   );
                 })}
@@ -788,7 +1359,7 @@ export function NotebookChatView({
             {activeNotebook && (
               <div className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
-                  <p className="text-xs font-semibold text-[#5E635C]">
+                  <p className="text-xs font-semibold text-[#5E635C] tabular-nums-mono">
                     Sources ({activeNotebook.sources.filter((s) => s.enabled).length}/
                     {activeNotebook.sources.length})
                   </p>
@@ -803,8 +1374,81 @@ export function NotebookChatView({
 
                 {showAddSource && (
                   <div className="p-3 bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg space-y-3">
+                    {/* Direct File Drop / Picker */}
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-medium text-[#5E635C]">
+                        Upload Document (.pdf, .docx, .md, .txt)
+                      </p>
+                      <input
+                        ref={sourceFileInputRef}
+                        type="file"
+                        multiple
+                        accept=".pdf,.docx,.md,.txt,text/plain,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        onChange={(e) => {
+                          if (e.target.files && e.target.files.length > 0) {
+                            void handleSourceFilesUpload(e.target.files);
+                          }
+                        }}
+                        className="sr-only"
+                      />
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => sourceFileInputRef.current?.click()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            sourceFileInputRef.current?.click();
+                          }
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setIsDraggingSourceFile(true);
+                        }}
+                        onDragLeave={() => setIsDraggingSourceFile(false)}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          setIsDraggingSourceFile(false);
+                          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                            void handleSourceFilesUpload(e.dataTransfer.files);
+                          }
+                        }}
+                        className={`flex flex-col items-center justify-center gap-1.5 px-3 py-3 rounded-lg border border-dashed text-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D4A3E] ${
+                          isDraggingSourceFile
+                            ? 'bg-[#E5EFE9] border-[#2D4A3E] text-[#2D4A3E]'
+                            : 'bg-[#FFFDF9] border-[#C5BDB0] hover:border-[#2D4A3E] text-[#5E635C]'
+                        }`}
+                      >
+                        {uploadingSourceFile ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-[#2D4A3E]" />
+                        ) : (
+                          <Upload className="w-4 h-4 text-[#2D4A3E]" />
+                        )}
+                        <span className="text-[11px] font-medium text-[#1E221F]">
+                          {uploadingSourceFile
+                            ? 'Extracting document text...'
+                            : 'Drop files here or click to browse'}
+                        </span>
+                        <span className="text-[10px] text-[#5E635C]">
+                          PDF, DOCX, Markdown, or Text
+                        </span>
+                      </div>
+
+                      {activeNotebook.linkedCourseId && (
+                        <label className="flex items-center gap-2 text-[11px] text-[#1E221F] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={saveDroppedToCourseNotes}
+                            onChange={(e) => setSaveDroppedToCourseNotes(e.target.checked)}
+                            className="rounded border-[#C5BDB0] text-[#2D4A3E] focus:ring-[#2D4A3E]"
+                          />
+                          <span>Also save to Course Notes</span>
+                        </label>
+                      )}
+                    </div>
+
                     {notes.length > 0 && (
-                      <div className="space-y-1">
+                      <div className="space-y-1 pt-2 border-t border-[#E2DBD0]">
                         <p className="text-[11px] font-medium text-[#5E635C]">From Notes</p>
                         <div className="max-h-24 overflow-y-auto space-y-1">
                           {notes.slice(0, 8).map((n) => (
@@ -914,7 +1558,10 @@ export function NotebookChatView({
                       </div>
                     )}
 
-                    <form onSubmit={handleAddCustomSource} className="space-y-2 pt-2 border-t border-[#E2DBD0]">
+                    <form
+                      onSubmit={handleAddCustomSource}
+                      className="space-y-2 pt-2 border-t border-[#E2DBD0]"
+                    >
                       <p className="text-[11px] font-medium text-[#5E635C]">Paste Reading / Excerpt</p>
                       <input
                         type="text"
@@ -942,7 +1589,7 @@ export function NotebookChatView({
                   </div>
                 )}
 
-                <div className="space-y-1.5 max-h-72 overflow-y-auto">
+                <div className="space-y-1.5 max-h-[420px] overflow-y-auto pr-0.5">
                   {activeNotebook.sources.map((src) => {
                     const isCourseSyncedNote =
                       Boolean(activeNotebook.linkedCourseId) &&
@@ -956,50 +1603,50 @@ export function NotebookChatView({
                           )
                       );
                     return (
-                    <div
-                      key={src.id}
-                      className="flex items-start justify-between gap-2 py-1.5 text-xs"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleSource(src.id)}
-                        className="flex items-start gap-2 text-left min-w-0 flex-1"
+                      <div
+                        key={src.id}
+                        className="flex items-start justify-between gap-2 py-1.5 text-xs"
                       >
-                        <span
-                          className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
-                            src.enabled
-                              ? 'bg-[#2D4A3E] border-[#2D4A3E] text-[#FFFDF9]'
-                              : 'border-[#C5BDB0]'
-                          }`}
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleSource(src.id)}
+                          className="flex items-start gap-2 text-left min-w-0 flex-1"
                         >
-                          {src.enabled && <Check className="w-2.5 h-2.5" />}
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block text-[#1E221F] truncate">{src.title}</span>
-                          <span className="text-[11px] text-[#5E635C]">
-                            {isCourseSyncedNote ? 'course note · auto-synced' : src.kind}
+                          <span
+                            className={`mt-0.5 w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 ${
+                              src.enabled
+                                ? 'bg-[#2D4A3E] border-[#2D4A3E] text-[#FFFDF9]'
+                                : 'border-[#C5BDB0]'
+                            }`}
+                          >
+                            {src.enabled && <Check className="w-2.5 h-2.5" />}
                           </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleRemoveSource(src.id)}
-                        title={
-                          isCourseSyncedNote
-                            ? 'Unlink note from course & remove from sources'
-                            : 'Remove source'
-                        }
-                        aria-label="Remove source"
-                        className="text-[#5E635C] hover:text-[#B03A3A]"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
+                          <span className="min-w-0">
+                            <span className="block text-[#1E221F] truncate">{src.title}</span>
+                            <span className="text-[11px] text-[#5E635C]">
+                              {isCourseSyncedNote ? 'course note · auto-synced' : src.kind}
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveSource(src.id)}
+                          title={
+                            isCourseSyncedNote
+                              ? 'Unlink note from course & remove from sources'
+                              : 'Remove source'
+                          }
+                          aria-label="Remove source"
+                          className="text-[#5E635C] hover:text-[#B03A3A]"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
                     );
                   })}
                   {activeNotebook.sources.length === 0 && (
                     <p className="text-xs text-[#5E635C]">
-                      Attach notes, courses, or pasted readings to ground Gemini&apos;s answers strictly in your materials.
+                      Attach notes, courses, uploaded files, or pasted readings to ground Gemini&apos;s answers strictly in your materials.
                     </p>
                   )}
                 </div>
@@ -1007,294 +1654,307 @@ export function NotebookChatView({
             )}
           </aside>
 
-          {/* Center: Grounded Q&A Stream */}
-          <section className="lg:col-span-5 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 flex flex-col min-h-[600px]">
-            {!activeNotebook ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center space-y-3">
-                <Layers className="w-6 h-6 text-[#5E635C]" />
-                <h2 className="font-editorial text-xl font-medium">Grounded Research Notebooks</h2>
-                <p className="text-sm text-[#5E635C] max-w-sm">
-                  Create a notebook on the left, attach your notes or readings, and interrogate them with inline citations, study guides, and active-recall flashcards.
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="pb-4 border-b border-[#EFEAE0] flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-1">
+          {/* Right 9 Columns: Wide Grounded Reading & Q&A Canvas + Collapsible Studio Drawer */}
+          <div className="lg:col-span-9 flex gap-5 min-h-[72vh]">
+            <section className="flex-1 min-w-0 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-6 flex flex-col min-h-[72vh] lg:h-[calc(100vh-12rem)]">
+              {!activeNotebook ? (
+                <div className="flex-1 flex flex-col items-center justify-center text-center space-y-3">
+                  <Layers className="w-6 h-6 text-[#5E635C]" />
+                  <h2 className="font-editorial text-xl font-medium">Grounded Research Notebooks</h2>
+                  <p className="text-sm text-[#5E635C] max-w-sm">
+                    Create a notebook on the left, attach your notes or readings, and interrogate them with inline citations, study guides, and active-recall flashcards.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="pb-4 border-b border-[#EFEAE0] flex flex-wrap items-center justify-between gap-3 shrink-0">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="font-editorial text-xl font-medium text-[#1E221F] truncate">
+                          {activeNotebook.title}
+                        </h2>
+                        {activeNotebookCourse && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E5EFE9] text-[#2D4A3E] text-[11px] font-medium">
+                            Auto-syncs {activeNotebookCourse.code || activeNotebookCourse.title} Notes
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#5E635C]">
+                        Answers are grounded strictly in your{' '}
+                        <span className="tabular-nums-mono">
+                          {activeNotebook.sources.filter((s) => s.enabled).length}
+                        </span>{' '}
+                        enabled sources
+                      </p>
+                    </div>
+
                     <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="font-editorial text-xl font-medium text-[#1E221F]">
-                        {activeNotebook.title}
-                      </h2>
-                      {activeNotebookCourse && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E5EFE9] text-[#2D4A3E] text-[11px] font-medium">
-                          Auto-syncs {activeNotebookCourse.code || activeNotebookCourse.title} Notes
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-[#5E635C]">
-                      Answers are grounded strictly in your{' '}
-                      <span className="tabular-nums-mono">
-                        {activeNotebook.sources.filter((s) => s.enabled).length}
-                      </span>{' '}
-                      enabled sources
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    {googleConnected && (
-                      <button
-                        type="button"
-                        disabled={syncingDriveNb}
-                        onClick={() => void handleSyncNotebookToDrive()}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#2D4A3E] bg-[#E5EFE9] hover:bg-[#D5E6DC] rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap"
-                        title="Sync compiled sources as a Google Doc in 'Aranya Notebooks' for Gemini Notebook / NotebookLM"
-                      >
-                        {syncingDriveNb ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <CloudUpload className="w-3.5 h-3.5" />
-                        )}
-                        Sync to Drive
-                      </button>
-                    )}
-                    {syncedDriveUrl && (
-                      <a
-                        href={syncedDriveUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#A84B2F] hover:underline whitespace-nowrap"
-                      >
-                        Open Doc
-                        <ArrowUpRight className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-y-auto py-5 space-y-5 max-h-[460px]">
-                  {activeNotebook.messages.map((m) => (
-                    <div
-                      key={m.id}
-                      className={`group text-sm ${
-                        m.role === 'user'
-                          ? 'bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl p-4 ml-8'
-                          : 'pr-2'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <p className="text-[11px] font-medium text-[#5E635C]">
-                          {m.role === 'user' ? 'You' : 'Aranya Notebook · Gemini'}
-                        </p>
-                        {m.role === 'assistant' && (
-                          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyMessage(m.id, m.content)}
-                              title="Copy response"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#1E221F] hover:bg-[#EFEAE0] rounded-md transition-colors"
-                            >
-                              {copiedMsgId === m.id ? (
-                                <Check className="w-3 h-3 text-[#2D4A3E]" />
-                              ) : (
-                                <Copy className="w-3 h-3" />
-                              )}
-                              {copiedMsgId === m.id ? 'Copied' : 'Copy'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void onSaveArtifactAsNote(
-                                  activeNotebook.title,
-                                  m.content,
-                                  'Course Notes',
-                                  activeNotebook.linkedCourseId
-                                )
-                              }
-                              title="Save as Note"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#2D4A3E] hover:bg-[#E5EFE9] rounded-md transition-colors"
-                            >
-                              <FilePlus2 className="w-3 h-3" />
-                              Save Note
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                      {m.role === 'user' ? (
-                        <p className="text-[#1E221F] whitespace-pre-wrap">{m.content}</p>
-                      ) : (
-                        <RichMarkdown>{m.content}</RichMarkdown>
-                      )}
-                    </div>
-                  ))}
-
-                  {(nbStreamingText || (nbBusy && nbStatus)) && (
-                    <div className="text-sm pr-2 space-y-2">
-                      <p className="text-[11px] font-medium text-[#2D4A3E] flex items-center gap-1.5">
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                        {nbStatus || 'Synthesizing from sources...'}
-                      </p>
-                      {nbStreamingText && <RichMarkdown>{nbStreamingText}</RichMarkdown>}
-                    </div>
-                  )}
-
-                  {activeNotebook.messages.length === 0 && !nbStreamingText && !nbBusy && (
-                    <div className="py-10 text-center space-y-2">
-                      <p className="text-sm text-[#5E635C]">
-                        Ask a question across your selected sources—equations render in LaTeX, and Gemini can automatically generate diagrams or illustrations right inside your prompt.
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                <div className="pt-3 border-t border-[#EFEAE0] space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      disabled={nbBusy}
-                      onClick={() => setNbImageMode((prev) => nextImageMode(prev))}
-                      title={IMAGE_MODE_META[nbImageMode].title}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border rounded-full transition-colors disabled:opacity-50 ${IMAGE_MODE_META[nbImageMode].className}`}
-                    >
-                      <ImageIcon className="w-3 h-3" />
-                      {IMAGE_MODE_META[nbImageMode].label}
-                    </button>
-                    <span className="text-[11px] text-[#5E635C]">
-                      Supports LaTeX ($...$ / $$...$$) &amp; automatic Gemini visuals
-                    </span>
-                  </div>
-                  <form onSubmit={handleAskNotebook} className="flex gap-2">
-                    <input
-                      type="text"
-                      value={nbQuestion}
-                      onChange={(e) => setNbQuestion(e.target.value)}
-                      placeholder="Ask across sources, derive equations, or request a diagram/image..."
-                      disabled={nbBusy}
-                      className="flex-1 px-3.5 py-2.5 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl focus:outline-none focus:border-[#2D4A3E] focus:ring-2 focus:ring-[#2D4A3E]/15 transition-all"
-                    />
-                    {nbBusy ? (
-                      <button
-                        type="button"
-                        onClick={() => nbAbortRef.current?.abort()}
-                        className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl whitespace-nowrap"
-                      >
-                        <Square className="w-3 h-3 fill-current" />
-                        Stop
-                      </button>
-                    ) : (
-                      <motion.button
-                        whileTap={{ scale: 0.97 }}
-                        type="submit"
-                        disabled={!nbQuestion.trim()}
-                        className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl disabled:opacity-50 whitespace-nowrap"
-                      >
-                        <Send className="w-3.5 h-3.5" />
-                        Ask
-                      </motion.button>
-                    )}
-                  </form>
-                </div>
-              </>
-            )}
-          </section>
-
-          {/* Right: Studio Synthesis Generators (Study Guide, Outline, Flashcards) */}
-          <aside className="lg:col-span-4 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-5 space-y-4">
-            <div className="space-y-1">
-              <h3 className="font-editorial text-lg font-medium">Notebook Studio</h3>
-              <p className="text-xs text-[#5E635C]">
-                Synthesize enabled sources into structured study outputs
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2">
-              {(
-                [
-                  { id: 'study-guide', label: 'Generate Study Guide & Equations', icon: Sparkles },
-                  { id: 'briefing-outline', label: 'Generate Essay / Briefing Outline', icon: Sparkles },
-                  { id: 'flashcards', label: 'Generate Active-Recall Flashcards', icon: Sparkles },
-                  { id: 'visual-diagram', label: 'Generate Visual Concept Diagram', icon: ImageIcon },
-                ] as const
-              ).map((btn) => {
-                const Icon = btn.icon;
-                return (
-                  <button
-                    key={btn.id}
-                    type="button"
-                    disabled={!activeNotebook || Boolean(studioGenerating)}
-                    onClick={() => void handleRunStudioGenerator(btn.id)}
-                    className="w-full text-left flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-[#1E221F] bg-[#F7F4EC] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-lg transition-colors disabled:opacity-50"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Icon
-                        className={`w-3.5 h-3.5 ${
-                          btn.id === 'visual-diagram' ? 'text-[#A84B2F]' : 'text-[#2D4A3E]'
-                        }`}
-                      />
-                      {btn.label}
-                    </span>
-                    {studioGenerating === btn.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Generated Artifacts */}
-            {activeNotebook && activeNotebook.artifacts.length > 0 && (
-              <div className="space-y-4 pt-3 border-t border-[#EFEAE0] max-h-[460px] overflow-y-auto">
-                {activeNotebook.artifacts.map((art) => (
-                  <div
-                    key={art.id}
-                    className="p-4 bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg space-y-3"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-semibold text-[#1E221F]">{art.title}</p>
-                        <p className="text-[11px] text-[#5E635C] tabular-nums-mono">
-                          {art.kind} · {art.createdAtIso.slice(0, 10)}
-                        </p>
-                      </div>
-                      {art.content && (
+                      {googleConnected && (
                         <button
                           type="button"
-                          onClick={() =>
-                            void onSaveArtifactAsNote(
-                              art.title,
-                              art.content || '',
-                              art.kind === 'briefing-outline' ? 'Essays & Drafts' : 'Course Notes',
-                              activeNotebook.linkedCourseId
-                            )
-                          }
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2D4A3E] hover:underline whitespace-nowrap"
+                          disabled={syncingDriveNb}
+                          onClick={() => void handleSyncNotebookToDrive()}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#2D4A3E] bg-[#E5EFE9] hover:bg-[#D5E6DC] rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap"
+                          title="Sync compiled sources as a Google Doc in 'Aranya Notebooks' for Gemini Notebook / NotebookLM"
                         >
-                          <FilePlus2 className="w-3 h-3" />
-                          Save Note
+                          {syncingDriveNb ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <CloudUpload className="w-3.5 h-3.5" />
+                          )}
+                          Sync to Drive
                         </button>
                       )}
+                      {syncedDriveUrl && (
+                        <a
+                          href={syncedDriveUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#A84B2F] hover:underline whitespace-nowrap"
+                        >
+                          Open Doc
+                          <ArrowUpRight className="w-3 h-3" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setStudioDrawerOpen((open) => !open)}
+                        aria-expanded={studioDrawerOpen}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D4A3E] ${
+                          studioDrawerOpen
+                            ? 'bg-[#2D4A3E] text-[#FFFDF9] border-[#2D4A3E]'
+                            : 'bg-[#F7F4EC] text-[#1E221F] border-[#E2DBD0] hover:border-[#2D4A3E]'
+                        }`}
+                      >
+                        <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Studio</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] leading-none tabular-nums-mono ${
+                            studioDrawerOpen
+                              ? 'bg-[#FFFDF9]/20 text-[#FFFDF9]'
+                              : 'bg-[#EFEAE0] text-[#5E635C]'
+                          }`}
+                        >
+                          {activeNotebook.artifacts.length}
+                        </span>
+                      </button>
                     </div>
+                  </div>
 
-                    {art.kind === 'flashcards' && art.flashcards ? (
-                      <FlashcardStage3D cards={art.flashcards} />
-                    ) : (
-                      <div className="max-h-80 overflow-y-auto">
-                        <RichMarkdown className="text-xs text-[#1E221F]">
-                          {art.content || ''}
-                        </RichMarkdown>
+                  <div
+                    ref={nbScrollRef}
+                    className="flex-1 min-h-0 overflow-y-auto py-5 space-y-5 pr-1"
+                  >
+                    {activeNotebook.messages.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`group text-sm ${
+                          m.role === 'user'
+                            ? 'bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl p-4 ml-8 sm:ml-14'
+                            : 'max-w-[76ch] pr-2'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <p className="text-[11px] font-medium text-[#5E635C]">
+                            {m.role === 'user' ? 'You' : 'Aranya Notebook · Gemini'}
+                          </p>
+                          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                            {m.role === 'assistant' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyMessage(m.id, m.content)}
+                                  title="Copy response"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#1E221F] hover:bg-[#EFEAE0] rounded-md transition-colors"
+                                >
+                                  {copiedMsgId === m.id ? (
+                                    <Check className="w-3 h-3 text-[#2D4A3E]" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  {copiedMsgId === m.id ? 'Copied' : 'Copy'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void onSaveArtifactAsNote(
+                                      activeNotebook.title,
+                                      m.content,
+                                      'Course Notes',
+                                      activeNotebook.linkedCourseId
+                                    )
+                                  }
+                                  title="Save as Note"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#2D4A3E] hover:bg-[#E5EFE9] rounded-md transition-colors"
+                                >
+                                  <FilePlus2 className="w-3 h-3" />
+                                  Save Note
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteNotebookMessage(m.id)}
+                              aria-label="Delete message"
+                              title="Delete message"
+                              className="inline-flex items-center gap-1 p-1 text-[#5E635C] hover:text-[#B03A3A] hover:bg-[#F6E9E4] rounded-md transition-colors"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                        {m.role === 'user' ? (
+                          <p className="text-[#1E221F] whitespace-pre-wrap">{m.content}</p>
+                        ) : (
+                          <RichMarkdown
+                            onCitationClick={(title) =>
+                              setCitationPreview({
+                                title,
+                                claimContext: extractClaimContext(m.content, title),
+                              })
+                            }
+                          >
+                            {m.content}
+                          </RichMarkdown>
+                        )}
+                      </div>
+                    ))}
+
+                    {(nbStreamingText || (nbBusy && nbStatus)) && (
+                      <div className="text-sm max-w-[76ch] pr-2 space-y-2">
+                        <p className="text-[11px] font-medium text-[#2D4A3E] flex items-center gap-1.5">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          {nbStatus || 'Synthesizing from sources...'}
+                        </p>
+                        {nbStreamingText && (
+                          <RichMarkdown
+                            onCitationClick={(title) =>
+                              setCitationPreview({
+                                title,
+                                claimContext: extractClaimContext(nbStreamingText, title),
+                              })
+                            }
+                          >
+                            {nbStreamingText}
+                          </RichMarkdown>
+                        )}
+                      </div>
+                    )}
+
+                    {activeNotebook.messages.length === 0 && !nbStreamingText && !nbBusy && (
+                      <div className="py-12 text-center space-y-2">
+                        <p className="text-sm text-[#5E635C] max-w-md mx-auto">
+                          Ask a question across your selected sources—equations render in LaTeX, citations open inline previews, and Gemini can generate diagrams inside your prompt.
+                        </p>
                       </div>
                     )}
                   </div>
-                ))}
-              </div>
+
+                  <div className="pt-3 border-t border-[#EFEAE0] space-y-2 shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        disabled={nbBusy}
+                        onClick={() => setNbImageMode((prev) => nextImageMode(prev))}
+                        title={IMAGE_MODE_META[nbImageMode].title}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border rounded-full transition-colors disabled:opacity-50 ${IMAGE_MODE_META[nbImageMode].className}`}
+                      >
+                        <ImageIcon className="w-3 h-3" />
+                        {IMAGE_MODE_META[nbImageMode].label}
+                      </button>
+                      <span className="text-[11px] text-[#5E635C]">
+                        Click any [Source: ...] pill to inspect the cited excerpt
+                      </span>
+                    </div>
+                    <form onSubmit={handleAskNotebook} className="flex gap-2">
+                      <input
+                        type="text"
+                        value={nbQuestion}
+                        onChange={(e) => setNbQuestion(e.target.value)}
+                        placeholder="Ask across sources, derive equations, or request a diagram/image..."
+                        disabled={nbBusy}
+                        className="flex-1 px-3.5 py-2.5 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-xl focus:outline-none focus:border-[#2D4A3E] focus:ring-2 focus:ring-[#2D4A3E]/15 transition-[border-color,box-shadow]"
+                      />
+                      {nbBusy ? (
+                        <button
+                          type="button"
+                          onClick={() => nbAbortRef.current?.abort()}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl whitespace-nowrap"
+                        >
+                          <Square className="w-3 h-3 fill-current" />
+                          Stop
+                        </button>
+                      ) : (
+                        <motion.button
+                          whileTap={{ scale: 0.96 }}
+                          type="submit"
+                          disabled={!nbQuestion.trim()}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          Ask
+                        </motion.button>
+                      )}
+                    </form>
+                  </div>
+                </>
+              )}
+            </section>
+
+            {/* Desktop Docked Studio Drawer */}
+            <AnimatePresence initial={false}>
+              {studioDrawerOpen && activeNotebook && (
+                <motion.aside
+                  initial={{ opacity: 0, x: 20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                  transition={{ duration: 0.22, ease: ARANYA_EASE }}
+                  aria-label="Notebook Studio"
+                  className="hidden lg:flex flex-col w-[360px] xl:w-[400px] shrink-0 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-5 space-y-4 min-h-[72vh] lg:h-[calc(100vh-12rem)] overflow-hidden"
+                >
+                  {renderStudioDrawerBody()}
+                </motion.aside>
+              )}
+            </AnimatePresence>
+          </div>
+
+          {/* Mobile Slide-Over Studio Drawer */}
+          <AnimatePresence>
+            {studioDrawerOpen && activeNotebook && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.18 }}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setStudioDrawerOpen(false);
+                }}
+                role="dialog"
+                aria-modal="true"
+                aria-label="Notebook Studio Drawer"
+                className="fixed inset-0 z-40 lg:hidden flex justify-end bg-[#1E221F]/35 backdrop-blur-[1px]"
+              >
+                <motion.aside
+                  initial={{ x: '100%' }}
+                  animate={{ x: 0 }}
+                  exit={{ x: '100%' }}
+                  transition={ARANYA_SPRING}
+                  className="w-full max-w-md h-full bg-[#FFFDF9] border-l border-[#E2DBD0] p-5 flex flex-col space-y-4 shadow-2xl overflow-hidden"
+                >
+                  {renderStudioDrawerBody()}
+                </motion.aside>
+              </motion.div>
             )}
-          </aside>
+          </AnimatePresence>
         </div>
       )}
 
       {/* MODE 2: ARANYA WORKSPACE CHAT */}
       {studioMode === 'chat' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch min-h-[72vh]">
           {/* Left Threads List */}
-          <aside className="lg:col-span-3 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
+          <aside className="lg:col-span-3 bg-[#FFFDF9] border border-[#E2DBD0] rounded-xl p-4 flex flex-col space-y-3 min-h-[320px] lg:h-[calc(100vh-12rem)]">
+            <div className="flex items-center justify-between shrink-0">
               <p className="text-xs font-semibold text-[#5E635C]">Conversations</p>
               <button
                 type="button"
@@ -1308,31 +1968,91 @@ export function NotebookChatView({
               </button>
             </div>
 
-            <div className="space-y-1 max-h-[520px] overflow-y-auto">
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-1 pr-0.5">
               {aiChats.map((c) => {
                 const selected = activeChat?.id === c.id;
+                const isEditing = editingChatId === c.id;
                 return (
                   <div
                     key={c.id}
-                    className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors ${
-                      selected ? 'bg-[#E5EFE9] text-[#1E221F] font-medium' : 'hover:bg-[#F7F4EC] text-[#5E635C]'
+                    className={`group/chat flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg text-xs transition-colors ${
+                      selected
+                        ? 'bg-[#E5EFE9] text-[#1E221F] font-medium'
+                        : 'hover:bg-[#F7F4EC] text-[#5E635C]'
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => setSelectedChatId(c.id)}
-                      className="truncate text-left flex-1"
-                    >
-                      {c.title}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void onDeleteChat(c.id)}
-                      aria-label="Delete thread"
-                      className="text-[#5E635C] hover:text-[#B03A3A]"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleCommitChatRename(c.id);
+                        }}
+                        className="flex items-center gap-1 flex-1 min-w-0"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editingChatTitle}
+                          onChange={(e) => setEditingChatTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setEditingChatId(null);
+                            }
+                          }}
+                          aria-label="Thread title"
+                          className="flex-1 min-w-0 px-1.5 py-0.5 text-xs bg-[#FFFDF9] border border-[#2D4A3E] rounded focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Save thread name"
+                          className="p-0.5 text-[#2D4A3E] hover:text-[#223A30]"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingChatId(null)}
+                          aria-label="Cancel rename"
+                          className="p-0.5 text-[#5E635C] hover:text-[#1E221F]"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedChatId(c.id)}
+                          className="truncate text-left flex-1"
+                        >
+                          {c.title}
+                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {onRenameChat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingChatId(c.id);
+                                setEditingChatTitle(c.title);
+                              }}
+                              aria-label="Rename thread"
+                              title="Rename thread"
+                              className="opacity-0 group-hover/chat:opacity-100 focus:opacity-100 p-0.5 text-[#5E635C] hover:text-[#2D4A3E] transition-opacity"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteChat(c.id)}
+                            aria-label="Delete thread"
+                            className="p-0.5 text-[#5E635C] hover:text-[#B03A3A]"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 );
               })}
@@ -1343,15 +2063,17 @@ export function NotebookChatView({
           </aside>
 
           {/* Main Chat Thread */}
-          <section className="lg:col-span-9 bg-[#FFFDF9] border border-[#E2DBD0] rounded-2xl p-6 flex flex-col min-h-[620px] relative shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#EFEAE0]">
-              <div className="flex items-center gap-3">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#2D4A3E] ring-4 ring-[#E5EFE9]" />
-                <div>
-                  <h2 className="font-editorial text-xl font-medium">
+          <section className="lg:col-span-9 bg-[#FFFDF9] border border-[#E2DBD0] rounded-2xl p-6 flex flex-col min-h-[72vh] lg:h-[calc(100vh-12rem)] relative shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#EFEAE0] shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#2D4A3E] ring-4 ring-[#E5EFE9] shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="font-editorial text-xl font-medium truncate">
                     {activeChat?.title || 'Aranya Companion Chat'}
                   </h2>
-                  <p className="text-xs text-[#5E635C]">Powered by Gemini · Persisted to cloud sync</p>
+                  <p className="text-xs text-[#5E635C]">
+                    Powered by Gemini · Workspace search &amp; action proposals
+                  </p>
                 </div>
               </div>
 
@@ -1372,7 +2094,7 @@ export function NotebookChatView({
                       activeChat.includeWorkspaceContext ? 'bg-[#2D4A3E]' : 'bg-[#C5BDB0]'
                     }`}
                   />
-                  <span>
+                  <span className="tabular-nums-mono">
                     {activeChat.includeWorkspaceContext
                       ? `Live Context (${tasks.filter((t) => t.status === 'todo').length} tasks · ${goals.filter((g) => g.status === 'active').length} goals)`
                       : 'Workspace Context Off'}
@@ -1388,7 +2110,7 @@ export function NotebookChatView({
                 const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
                 setShowScrollBottom(dist > 140);
               }}
-              className="flex-1 overflow-y-auto py-5 space-y-5 max-h-[460px] pr-1 scroll-smooth"
+              className="flex-1 min-h-0 overflow-y-auto py-5 space-y-5 pr-1 scroll-smooth"
             >
               <AnimatePresence initial={false}>
                 {(activeChat?.messages || []).map((m) => (
@@ -1399,80 +2121,84 @@ export function NotebookChatView({
                     transition={{ duration: 0.22, ease: ARANYA_EASE }}
                     className={`group text-sm ${
                       m.role === 'user'
-                        ? 'bg-[#F7F4EC] border border-[#E2DBD0] rounded-2xl rounded-tr-sm p-4 ml-10 sm:ml-16 shadow-2xs'
-                        : 'aranya-prose max-w-[72ch] bg-[#FFFDF9] border border-[#EFEAE0] rounded-2xl rounded-tl-sm p-4 shadow-2xs'
+                        ? 'bg-[#F7F4EC] border border-[#E2DBD0] rounded-2xl rounded-tr-sm p-4 ml-10 sm:ml-20 shadow-2xs'
+                        : 'aranya-prose max-w-[76ch] bg-[#FFFDF9] border border-[#EFEAE0] rounded-2xl rounded-tl-sm p-4 shadow-2xs'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 mb-1.5">
                       <p className="text-[11px] font-medium text-[#5E635C]">
                         {m.role === 'user' ? 'You' : 'Aranya · Gemini'}
                       </p>
-                      {m.role === 'assistant' && (
-                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyMessage(m.id, m.content)}
-                            title="Copy response"
-                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#1E221F] hover:bg-[#EFEAE0] rounded-md transition-colors"
-                          >
-                            {copiedMsgId === m.id ? (
-                              <Check className="w-3 h-3 text-[#2D4A3E]" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
-                            {copiedMsgId === m.id ? 'Copied' : 'Copy'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void onSaveArtifactAsNote(
-                                activeChat?.title || 'Chat Synthesis',
-                                m.content,
-                                'Essays & Drafts'
-                              )
-                            }
-                            title="Save as Note"
-                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#2D4A3E] hover:bg-[#E5EFE9] rounded-md transition-colors"
-                          >
-                            <FilePlus2 className="w-3 h-3" />
-                            Save Note
-                          </button>
-                          {onCreateTaskFromChat && (
+                      <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                        {m.role === 'assistant' && (
+                          <>
                             <button
                               type="button"
-                              onClick={() => {
-                                const firstLine = m.content
-                                  .split('\n')
-                                  .map((l) => l.replace(/^[-*#\s\d.]+/, '').trim())
-                                  .find((l) => l.length > 4);
-                                void onCreateTaskFromChat(
-                                  (firstLine || 'Follow up on Gemini insight').slice(0, 140)
-                                );
-                              }}
-                              title="Create Task from response"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#A84B2F] hover:bg-[#F6E9E4] rounded-md transition-colors"
+                              onClick={() => void handleCopyMessage(m.id, m.content)}
+                              title="Copy response"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#1E221F] hover:bg-[#EFEAE0] rounded-md transition-colors"
                             >
-                              <CheckSquare className="w-3 h-3" />
-                              Task
+                              {copiedMsgId === m.id ? (
+                                <Check className="w-3 h-3 text-[#2D4A3E]" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              {copiedMsgId === m.id ? 'Copied' : 'Copy'}
                             </button>
-                          )}
-                        </div>
-                      )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void onSaveArtifactAsNote(
+                                  activeChat?.title || 'Chat Synthesis',
+                                  m.content,
+                                  'Essays & Drafts'
+                                )
+                              }
+                              title="Save as Note"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#5E635C] hover:text-[#2D4A3E] hover:bg-[#E5EFE9] rounded-md transition-colors"
+                            >
+                              <FilePlus2 className="w-3 h-3" />
+                              Save Note
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteChatMessage(m.id)}
+                          aria-label="Delete message"
+                          title="Delete message"
+                          className="inline-flex items-center gap-1 p-1 text-[#5E635C] hover:text-[#B03A3A] hover:bg-[#F6E9E4] rounded-md transition-colors"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
+
                     {m.role === 'user' ? (
                       <p className="text-[#1E221F] whitespace-pre-wrap">{m.content}</p>
                     ) : (
-                      <RichMarkdown>{m.content}</RichMarkdown>
+                      <>
+                        <RichMarkdown>{m.content}</RichMarkdown>
+                        {m.proposedActions && m.proposedActions.length > 0 && (
+                          <ChatActionProposalCard
+                            actions={m.proposedActions}
+                            onApplyAction={(action) => handleApplyMessageAction(m.id, action)}
+                            onApplyAll={(actions) => handleApplyAllMessageActions(m.id, actions)}
+                          />
+                        )}
+                      </>
                     )}
                   </motion.div>
                 ))}
               </AnimatePresence>
 
-              {(chatStreamingText || (chatBusy && chatStatus)) && (
+              {(chatStreamingText ||
+                chatStreamingProposedActions.length > 0 ||
+                (chatBusy && chatStatus)) && (
                 <motion.div
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
-                  className="text-sm max-w-[72ch] bg-[#FFFDF9] border border-[#2D4A3E]/25 rounded-2xl rounded-tl-sm p-4 space-y-2"
+                  className="text-sm max-w-[76ch] bg-[#FFFDF9] border border-[#2D4A3E]/25 rounded-2xl rounded-tl-sm p-4 space-y-2"
                 >
                   <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-[#2D4A3E] animate-bindu-breathe" />
@@ -1481,13 +2207,20 @@ export function NotebookChatView({
                     </p>
                   </div>
                   {chatStreamingText && <RichMarkdown>{chatStreamingText}</RichMarkdown>}
+                  {chatStreamingProposedActions.length > 0 && (
+                    <ChatActionProposalCard
+                      actions={chatStreamingProposedActions}
+                      onApplyAction={async () => {}}
+                      disabled
+                    />
+                  )}
                 </motion.div>
               )}
 
               {(activeChat?.messages.length ?? 0) === 0 && !chatStreamingText && (
                 <div className="py-8 space-y-4">
                   <p className="text-sm text-[#5E635C]">
-                    Ask Aranya to help plan your deep-work blocks, reconcile competing deadlines, break down a technical topic, or draft a reflection.
+                    Ask Aranya to search your notes &amp; projects, design deep-work focus blocks, propose tasks, or reconcile competing deadlines.
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {[
@@ -1499,7 +2232,7 @@ export function NotebookChatView({
                       <motion.button
                         key={starter}
                         whileHover={{ y: -2 }}
-                        whileTap={{ scale: 0.99 }}
+                        whileTap={{ scale: 0.98 }}
                         type="button"
                         onClick={() => void handleSendChat(starter)}
                         className="text-left p-3.5 text-xs text-[#1E221F] bg-[#F7F4EC] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-xl transition-colors"
@@ -1533,24 +2266,27 @@ export function NotebookChatView({
             </AnimatePresence>
 
             {/* Interactive Modern Chat Bar */}
-            <div className="pt-3 border-t border-[#EFEAE0] space-y-2.5">
+            <div className="pt-3 border-t border-[#EFEAE0] space-y-2.5 shrink-0">
               {/* Quick-action chips & Visual mode control */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
                     {
                       label: '/plan-blocks',
-                      prompt: 'Design my Ekagrata focus blocks for today based on my open tasks and deadlines.',
+                      prompt:
+                        'Design my Ekagrata focus blocks for today based on my open tasks and deadlines.',
                       mode: undefined,
                     },
                     {
                       label: '/neti-neti',
-                      prompt: 'Apply Neti Neti: which 3 tasks matter most right now, and what should I defer?',
+                      prompt:
+                        'Apply Neti Neti: which 3 tasks matter most right now, and what should I defer?',
                       mode: undefined,
                     },
                     {
                       label: '/study-sprint',
-                      prompt: 'Turn my active course modules into a 45-minute active-recall study sprint.',
+                      prompt:
+                        'Turn my active course modules into a 45-minute active-recall study sprint.',
                       mode: undefined,
                     },
                     {
@@ -1591,7 +2327,7 @@ export function NotebookChatView({
                   e.preventDefault();
                   void handleSendChat();
                 }}
-                className="flex items-end gap-2 bg-[#F7F4EC] border border-[#E2DBD0] focus-within:border-[#2D4A3E] focus-within:ring-2 focus-within:ring-[#2D4A3E]/15 rounded-2xl p-2 transition-all"
+                className="flex items-end gap-2 bg-[#F7F4EC] border border-[#E2DBD0] focus-within:border-[#2D4A3E] focus-within:ring-2 focus-within:ring-[#2D4A3E]/15 rounded-2xl p-2 transition-[border-color,box-shadow]"
               >
                 <textarea
                   ref={chatTextareaRef}
@@ -1610,7 +2346,7 @@ export function NotebookChatView({
                 />
                 {chatBusy ? (
                   <motion.button
-                    whileTap={{ scale: 0.95 }}
+                    whileTap={{ scale: 0.96 }}
                     type="button"
                     onClick={() => chatAbortRef.current?.abort()}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl whitespace-nowrap shrink-0"
@@ -1620,7 +2356,7 @@ export function NotebookChatView({
                   </motion.button>
                 ) : (
                   <motion.button
-                    whileTap={{ scale: 0.95 }}
+                    whileTap={{ scale: 0.96 }}
                     type="submit"
                     disabled={!chatInput.trim()}
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl disabled:opacity-45 whitespace-nowrap shrink-0 transition-colors"
@@ -1634,6 +2370,15 @@ export function NotebookChatView({
           </section>
         </div>
       )}
+
+      {/* Citation Preview Modal */}
+      <NotebookCitationPreviewModal
+        citedTitle={citationPreview?.title ?? null}
+        claimContext={citationPreview?.claimContext}
+        sources={activeNotebook?.sources || []}
+        onClose={() => setCitationPreview(null)}
+        onOpenNote={onOpenNoteFromCitation}
+      />
     </div>
   );
 }

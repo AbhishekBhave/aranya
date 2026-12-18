@@ -95,6 +95,10 @@
           "type": "string",
           "maxLength": 128
         },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "focusMinutesLogged": {
           "type": "number"
         },
@@ -152,6 +156,10 @@
           "maxLength": 128
         },
         "linkedCourseId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedProjectId": {
           "type": "string",
           "maxLength": 128
         },
@@ -296,11 +304,15 @@
         "insight": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 3000
+          "maxLength": 15000
         },
         "context": {
           "type": "string",
           "maxLength": 3000
+        },
+        "sourceKind": {
+          "type": "string",
+          "enum": ["reflection", "book", "note", "experience"]
         },
         "pillar": {
           "type": "string",
@@ -363,6 +375,14 @@
           "maxLength": 128
         },
         "linkedLessonId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedModuleId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "linkedProjectId": {
           "type": "string",
           "maxLength": 128
         },
@@ -550,6 +570,148 @@
         }
       },
       "required": ["ownerId", "title", "source", "startIso", "endIso", "createdAt", "updatedAt"]
+    },
+    "StudyDeck": {
+      "title": "StudyDeck",
+      "description": "Spaced repetition / active recall flashcard deck linked to courses, modules, or notes.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "courseId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "moduleId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "primaryNoteId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "cards": {
+          "type": "array",
+          "description": "Up to 120 study card objects"
+        },
+        "recentAttempts": {
+          "type": "array",
+          "description": "Up to 30 recent study attempt records"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "cards", "recentAttempts", "createdAt", "updatedAt"]
+    },
+    "ProjectItem": {
+      "title": "ProjectItem",
+      "description": "Tracked project with pillar alignment, linked goal, focus minutes, and deliverables.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "paused", "completed"]
+        },
+        "pillar": {
+          "type": "string",
+          "enum": ["Vidya", "Karma", "Sharira", "Sanga", "Atman"]
+        },
+        "linkedGoalId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "targetDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "focusMinutesLogged": {
+          "type": "number"
+        },
+        "deliverables": {
+          "type": "array",
+          "description": "Up to 30 project deliverable objects"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "status", "pillar", "focusMinutesLogged", "deliverables", "createdAt", "updatedAt"]
+    },
+    "WeeklyReview": {
+      "title": "WeeklyReview",
+      "description": "Weekly reflection capturing wins, frictions, next priorities, and optional AI synthesis.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "weekStartKey": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "wins": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "frictions": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "nextPriorities": {
+          "type": "array",
+          "description": "Up to 5 priority strings (max 240 chars each)"
+        },
+        "aiSynthesis": {
+          "type": "string",
+          "maxLength": 6000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "weekStartKey", "wins", "frictions", "nextPriorities", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -596,6 +758,18 @@
     "/users/{userId}/importedEvents/{eventId}": {
       "schema": { "$ref": "#/entities/ImportedEvent" },
       "description": "Imported ICS calendar events from Canvas or Outlook."
+    },
+    "/users/{userId}/studyDecks/{deckId}": {
+      "schema": { "$ref": "#/entities/StudyDeck" },
+      "description": "Flashcard study decks and recent study attempts."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ProjectItem" },
+      "description": "Tracked projects with deliverables and focus minute totals."
+    },
+    "/users/{userId}/weeklyReviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/WeeklyReview" },
+      "description": "Weekly reflection reviews and priorities."
     }
   }
 }

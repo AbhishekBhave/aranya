@@ -16,6 +16,7 @@ import {
   type StudyNoteSource,
 } from '../../../lib/activeRecallEngine';
 import { evaluateStudyAttempt, type FeynmanEvaluationDto } from '../../../lib/api';
+import type { StudyAttemptSummary } from '../../../types/aranya';
 import { TACTILE_TAP } from '../../MotionPrimitives';
 import { RichMarkdown } from '../../RichMarkdown';
 
@@ -55,9 +56,10 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 
 interface FeynmanStudioProps {
   sources: StudyNoteSource[];
+  onRecordAttempt?: (attempt: Omit<StudyAttemptSummary, 'id' | 'completedAtIso'>) => Promise<void>;
 }
 
-export function FeynmanStudio({ sources }: FeynmanStudioProps) {
+export function FeynmanStudio({ sources, onRecordAttempt }: FeynmanStudioProps) {
   const sections = useMemo(() => splitNotesIntoStudySections(sources), [sources]);
   const [selectedTopic, setSelectedTopic] = useState<string>(
     sections[0]?.heading || sources[0]?.title || 'Core Concept'
@@ -72,6 +74,7 @@ export function FeynmanStudio({ sources }: FeynmanStudioProps) {
   const [error, setError] = useState<string | null>(null);
 
   const recognitionRef = useRef<SpeechRecognitionInstanceLike | null>(null);
+  const startedAtRef = useRef<number>(Date.now());
   const speechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
 
   useEffect(() => {
@@ -143,6 +146,12 @@ export function FeynmanStudio({ sources }: FeynmanStudioProps) {
         },
       });
       setFeedback(res);
+      const durationMins = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 60000));
+      void onRecordAttempt?.({
+        method: 'feynman',
+        scorePct: Math.max(0, Math.min(100, Math.round(res.clarityScore))),
+        durationMins,
+      });
       if (combinedWithFollowUp) {
         setExplanation(fullText);
         setFollowUpReply('');

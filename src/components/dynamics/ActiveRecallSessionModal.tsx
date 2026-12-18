@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  BookOpen,
   BookOpenCheck,
   Check,
   Clock,
@@ -12,10 +13,18 @@ import {
   Plus,
   X,
 } from 'lucide-react';
-import type { CourseItem, NoteItem } from '../../types/aranya';
+import type {
+  CourseItem,
+  NoteItem,
+  SrsCardItem,
+  StudyAttemptSummary,
+  StudyDeckItem,
+} from '../../types/aranya';
 import type { StudyNoteSource } from '../../lib/activeRecallEngine';
 import { ARANYA_EASE, ARANYA_SPRING, TACTILE_TAP } from '../MotionPrimitives';
 import { BinduMark } from '../SacredMotifs';
+import { getCanonicalStudyDeckId } from '../../lib/studyDeckSync';
+import { makeSafeId } from '../../lib/firestore';
 import { BlurtingStudio } from './study/BlurtingStudio';
 import { PracticeExamStudio } from './study/PracticeExamStudio';
 import { SpacedFlashcardsStudio } from './study/SpacedFlashcardsStudio';
@@ -67,14 +76,44 @@ const STUDY_METHODS: {
   },
 ];
 
+export type RecordStudyAttemptInputHandler = (input: {
+  deckId?: string;
+  title?: string;
+  courseId?: string;
+  moduleId?: string;
+  primaryNoteId?: string;
+  attempt: StudyAttemptSummary;
+  updatedCards?: SrsCardItem[];
+}) => Promise<string | void>;
+
+export type RecordStudyAttemptSummaryHandler = (
+  attempt: Omit<StudyAttemptSummary, 'id' | 'completedAtIso'>
+) => Promise<void>;
+
 interface ActiveRecallSessionModalProps {
-  primaryNote: NoteItem;
-  liveTitle: string;
-  liveContent: string;
+  primaryNote?: NoteItem;
+  liveTitle?: string;
+  liveContent?: string;
   allNotes: NoteItem[];
   linkedCourse?: CourseItem;
+  courseNotes?: NoteItem[];
+  initialSources?: StudyNoteSource[];
+  studyDeck?: StudyDeckItem;
+  studyDecks?: StudyDeckItem[];
+  moduleScopeId?: string;
   showDevanagari: boolean;
   initialMethod?: ActiveRecallMethodId;
+  onSaveStudyCards?: (cards: SrsCardItem[]) => Promise<void>;
+  onUpsertStudyDeck?: (input: {
+    deckId?: string;
+    title: string;
+    courseId?: string;
+    moduleId?: string;
+    primaryNoteId?: string;
+    cards: SrsCardItem[];
+    recentAttempts?: StudyAttemptSummary[];
+  }) => Promise<string | void>;
+  onRecordStudyAttempt?: RecordStudyAttemptSummaryHandler | RecordStudyAttemptInputHandler;
   onSaveRevisionAsNote?: (title: string, content: string) => Promise<void>;
   onLogCourseMinutes?: (courseId: string, minutes: number) => Promise<void>;
   onClose: () => void;
@@ -86,8 +125,16 @@ export function ActiveRecallSessionModal({
   liveContent,
   allNotes,
   linkedCourse,
+  courseNotes,
+  initialSources,
+  studyDeck,
+  studyDecks,
+  moduleScopeId,
   showDevanagari,
   initialMethod = 'blurting',
+  onSaveStudyCards,
+  onUpsertStudyDeck,
+  onRecordStudyAttempt,
   onSaveRevisionAsNote,
   onLogCourseMinutes,
   onClose,
@@ -115,38 +162,190 @@ export function ActiveRecallSessionModal({
     };
   }, []);
 
-  // Sibling notes (prioritize same course, then same collection)
-  const siblingCandidates = useMemo(() => {
-    return allNotes
-      .filter((n) => n.id !== primaryNote.id && n.content.trim().length > 0)
-      .sort((a, b) => {
-        const aSameCourse =
-          primaryNote.linkedCourseId && a.linkedCourseId === primaryNote.linkedCourseId ? 1 : 0;
-        const bSameCourse =
-          primaryNote.linkedCourseId && b.linkedCourseId === primaryNote.linkedCourseId ? 1 : 0;
-        if (aSameCourse !== bSameCourse) return bSameCourse - aSameCourse;
-        const aSameCol = a.collection === primaryNote.collection ? 1 : 0;
-        const bSameCol = b.collection === primaryNote.collection ? 1 : 0;
-        return bSameCol - aSameCol;
-      });
-  }, [allNotes, primaryNote]);
-
-  const activeSources = useMemo<StudyNoteSource[]>(() => {
-    const base: StudyNoteSource = {
-      id: primaryNote.id,
-      title: liveTitle.trim() || primaryNote.title,
-      content: liveContent,
+  // Escape key closes modal when not focused inside an input/textarea
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      onClose();
     };
-    const extras = extraNoteIds
-      .map((id) => allNotes.find((n) => n.id === id))
-      .filter((n): n is NoteItem => Boolean(n))
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const baseSources = useMemo<StudyNoteSource[]>(() => {
+    if (primaryNote) {
+      return [
+        {
+          id: primaryNote.id,
+          title: (liveTitle || '').trim() || primaryNote.title,
+          content: liveContent ?? primaryNote.content,
+        },
+      ];
+    }
+    if (initialSources) {
+      return initialSources.filter((s) => s.content.trim().length > 0);
+    }
+    const resolvedNotes =
+      courseNotes ??
+      (linkedCourse ? allNotes.filter((n) => n.linkedCourseId === linkedCourse.id) : []);
+    return resolvedNotes
+      .filter((n) => n.content.trim().length > 0)
       .map((n) => ({
         id: n.id,
         title: n.title,
         content: n.content,
       }));
-    return [base, ...extras];
-  }, [primaryNote, liveTitle, liveContent, extraNoteIds, allNotes]);
+  }, [primaryNote, liveTitle, liveContent, initialSources, courseNotes, linkedCourse, allNotes]);
+
+  const baseSourceIds = useMemo(
+    () => new Set(baseSources.map((s) => s.id)),
+    [baseSources]
+  );
+
+  // Sibling notes (prioritize same course, then same collection)
+  const siblingCandidates = useMemo(() => {
+    const targetCourseId = primaryNote?.linkedCourseId || linkedCourse?.id;
+    return allNotes
+      .filter((n) => !baseSourceIds.has(n.id) && n.content.trim().length > 0)
+      .sort((a, b) => {
+        const aSameCourse = targetCourseId && a.linkedCourseId === targetCourseId ? 1 : 0;
+        const bSameCourse = targetCourseId && b.linkedCourseId === targetCourseId ? 1 : 0;
+        if (aSameCourse !== bSameCourse) return bSameCourse - aSameCourse;
+        if (primaryNote) {
+          const aSameCol = a.collection === primaryNote.collection ? 1 : 0;
+          const bSameCol = b.collection === primaryNote.collection ? 1 : 0;
+          return bSameCol - aSameCol;
+        }
+        return 0;
+      });
+  }, [allNotes, baseSourceIds, primaryNote, linkedCourse]);
+
+  const activeSources = useMemo<StudyNoteSource[]>(() => {
+    const extras = extraNoteIds
+      .map((id) => allNotes.find((n) => n.id === id))
+      .filter((n): n is NoteItem => Boolean(n) && !baseSourceIds.has(n!.id))
+      .map((n) => ({
+        id: n.id,
+        title: n.title,
+        content: n.content,
+      }));
+    return [...baseSources, ...extras];
+  }, [baseSources, extraNoteIds, allNotes, baseSourceIds]);
+
+  const hasStudySources = useMemo(
+    () => activeSources.some((s) => s.content.trim().length > 0),
+    [activeSources]
+  );
+
+  const resolvedCourseId = linkedCourse?.id || primaryNote?.linkedCourseId || undefined;
+  const resolvedModuleScopeId = moduleScopeId ?? primaryNote?.linkedModuleId ?? undefined;
+
+  const canonicalDeckId = useMemo(
+    () =>
+      getCanonicalStudyDeckId({
+        courseId: resolvedCourseId,
+        noteId: primaryNote?.id,
+      }),
+    [resolvedCourseId, primaryNote?.id]
+  );
+
+  const resolvedStudyDeck = useMemo(
+    () =>
+      studyDeck ??
+      studyDecks?.find(
+        (d) =>
+          d.id === canonicalDeckId ||
+          (resolvedCourseId && d.courseId === resolvedCourseId) ||
+          (primaryNote?.id && d.primaryNoteId === primaryNote.id)
+      ),
+    [studyDeck, studyDecks, canonicalDeckId, resolvedCourseId, primaryNote?.id]
+  );
+
+  const scopedModule = useMemo(
+    () =>
+      resolvedModuleScopeId && linkedCourse
+        ? linkedCourse.modules.find((m) => m.id === resolvedModuleScopeId) || null
+        : null,
+    [resolvedModuleScopeId, linkedCourse]
+  );
+
+  const sessionTitle = useMemo(() => {
+    if (primaryNote) {
+      return (liveTitle || '').trim() || primaryNote.title;
+    }
+    if (scopedModule && linkedCourse) {
+      return `${linkedCourse.code || linkedCourse.title} · ${scopedModule.title}`;
+    }
+    if (linkedCourse) {
+      return linkedCourse.title;
+    }
+    return initialSources?.[0]?.title || 'Active Recall Session';
+  }, [primaryNote, liveTitle, scopedModule, linkedCourse, initialSources]);
+
+  const resolvedSaveStudyCards = useMemo(() => {
+    if (onSaveStudyCards) return onSaveStudyCards;
+    if (!onUpsertStudyDeck) return undefined;
+    return async (cards: SrsCardItem[]) => {
+      await onUpsertStudyDeck({
+        deckId: canonicalDeckId,
+        title: linkedCourse
+          ? `${linkedCourse.code ? `${linkedCourse.code} · ` : ''}${linkedCourse.title}`
+          : sessionTitle,
+        courseId: resolvedCourseId,
+        moduleId: resolvedModuleScopeId,
+        primaryNoteId: primaryNote?.id,
+        cards,
+      });
+    };
+  }, [
+    onSaveStudyCards,
+    onUpsertStudyDeck,
+    canonicalDeckId,
+    linkedCourse,
+    sessionTitle,
+    resolvedCourseId,
+    resolvedModuleScopeId,
+    primaryNote?.id,
+  ]);
+
+  const resolvedRecordAttempt = useMemo<RecordStudyAttemptSummaryHandler | undefined>(() => {
+    if (!onRecordStudyAttempt) return undefined;
+    if (onUpsertStudyDeck && !onSaveStudyCards) {
+      const inputHandler = onRecordStudyAttempt as RecordStudyAttemptInputHandler;
+      return async (attempt) => {
+        const fullAttempt: StudyAttemptSummary = {
+          id: makeSafeId('att'),
+          method: attempt.method,
+          scorePct: attempt.scorePct,
+          durationMins: attempt.durationMins,
+          completedAtIso: new Date().toISOString(),
+        };
+        await inputHandler({
+          deckId: canonicalDeckId,
+          title: linkedCourse
+            ? `${linkedCourse.code ? `${linkedCourse.code} · ` : ''}${linkedCourse.title}`
+            : sessionTitle,
+          courseId: resolvedCourseId,
+          moduleId: resolvedModuleScopeId,
+          primaryNoteId: primaryNote?.id,
+          attempt: fullAttempt,
+        });
+      };
+    }
+    return onRecordStudyAttempt as RecordStudyAttemptSummaryHandler;
+  }, [
+    onRecordStudyAttempt,
+    onUpsertStudyDeck,
+    onSaveStudyCards,
+    canonicalDeckId,
+    linkedCourse,
+    sessionTitle,
+    resolvedCourseId,
+    resolvedModuleScopeId,
+    primaryNote?.id,
+  ]);
 
   const formatClock = (sec: number) => {
     const mins = Math.floor(sec / 60);
@@ -155,6 +354,7 @@ export function ActiveRecallSessionModal({
   };
 
   const elapsedMins = Math.max(1, Math.round(elapsedSec / 60));
+  const cloudCardCount = resolvedStudyDeck?.cards.length || 0;
 
   return (
     <motion.div
@@ -189,7 +389,7 @@ export function ActiveRecallSessionModal({
             </div>
             <div className="flex items-center gap-2.5">
               <h2 className="font-editorial text-lg sm:text-xl font-medium text-[#1E221F] truncate max-w-md">
-                {liveTitle.trim() || primaryNote.title}
+                {sessionTitle}
                 {extraNoteIds.length > 0 && ` + ${extraNoteIds.length} more`}
               </h2>
 
@@ -334,24 +534,78 @@ export function ActiveRecallSessionModal({
       {/* Scrollable Full-Screen Active Recall Arena */}
       <main className="flex-1 overflow-y-auto px-5 md:px-8 py-6">
         <div className="max-w-[1320px] mx-auto pb-12">
-          {method === 'blurting' && (
-            <BlurtingStudio
-              sources={activeSources}
-              onSaveAsNote={onSaveRevisionAsNote}
-            />
-          )}
-          {method === 'practice-exam' && (
-            <PracticeExamStudio sources={activeSources} />
-          )}
-          {method === 'flashcards' && (
-            <SpacedFlashcardsStudio
-              primaryNoteId={primaryNote.id}
-              sources={activeSources}
-            />
-          )}
-          {method === 'feynman' && <FeynmanStudio sources={activeSources} />}
-          {method === 'concept-map' && (
-            <ConceptMapStudio sources={activeSources} />
+          {!hasStudySources && method !== 'flashcards' ? (
+            <div className="bg-[#FFFDF9] border border-[#E2DBD0] rounded-2xl p-10 text-center space-y-4 max-w-xl mx-auto mt-6">
+              <BookOpen className="w-7 h-7 text-[#A84B2F] mx-auto" />
+              <h3 className="font-editorial text-2xl font-medium text-[#1E221F]">
+                No Study Notes in This Scope Yet
+              </h3>
+              <p className="text-sm text-[#5E635C] leading-relaxed">
+                {scopedModule
+                  ? `Module "${scopedModule.title}" doesn't have any linked notes yet. Link a note to this module or combine other notes to practice ${STUDY_METHODS.find((m) => m.id === method)?.label}.`
+                  : 'Connect or write at least one course note to unlock Blurting, Mock Exams, Feynman teaching, and Memory Mapping.'}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                {cloudCardCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setMethod('flashcards')}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    Review Cloud Flashcards ({cloudCardCount})
+                  </button>
+                )}
+                {siblingCandidates.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowScopeDrawer(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[#1E221F] bg-[#EFEAE0] hover:bg-[#E2DBD0] rounded-xl"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Combine Notes
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {method === 'blurting' && (
+                <BlurtingStudio
+                  sources={activeSources}
+                  onSaveAsNote={onSaveRevisionAsNote}
+                  onRecordAttempt={resolvedRecordAttempt}
+                />
+              )}
+              {method === 'practice-exam' && (
+                <PracticeExamStudio
+                  sources={activeSources}
+                  onRecordAttempt={resolvedRecordAttempt}
+                />
+              )}
+              {method === 'flashcards' && (
+                <SpacedFlashcardsStudio
+                  primaryNoteId={primaryNote?.id}
+                  sources={activeSources}
+                  studyDeck={resolvedStudyDeck}
+                  moduleScopeId={resolvedModuleScopeId}
+                  onSaveStudyCards={resolvedSaveStudyCards}
+                  onRecordAttempt={resolvedRecordAttempt}
+                />
+              )}
+              {method === 'feynman' && (
+                <FeynmanStudio
+                  sources={activeSources}
+                  onRecordAttempt={resolvedRecordAttempt}
+                />
+              )}
+              {method === 'concept-map' && (
+                <ConceptMapStudio
+                  sources={activeSources}
+                  onRecordAttempt={resolvedRecordAttempt}
+                />
+              )}
+            </>
           )}
         </div>
       </main>

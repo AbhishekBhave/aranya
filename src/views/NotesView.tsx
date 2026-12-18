@@ -1,27 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RichMarkdown } from '../components/RichMarkdown';
 import {
+  ArrowRight,
   ArrowUpRight,
   BookMarked,
   BookOpen,
-  BookOpenCheck,
   CheckCircle2,
   Columns2,
+  Compass,
   Download,
   Eye,
   FolderOpen,
-  GitFork,
   GraduationCap,
   HardDrive,
-  Layers,
   Link2,
   Loader2,
   Maximize2,
-  Mic,
   Minimize2,
   PanelLeft,
   Pencil,
-  PenLine,
   Plus,
   Search,
   Sparkles,
@@ -31,7 +28,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
-  NOTE_COLLECTIONS,
+  ACTIVE_NOTE_COLLECTIONS,
   type CourseItem,
   type DriveAttachment,
   type DriveFileItem,
@@ -39,7 +36,12 @@ import {
   type LifeLesson,
   type NoteCollection,
   type NoteItem,
+  type ProjectItem,
+  type SrsCardItem,
+  type StudyAttemptSummary,
+  type StudyDeckItem,
 } from '../types/aranya';
+import { planOperatingPrinciplesMigration } from '../lib/principlesMigration';
 import {
   exportDriveDocContent,
   extractNoteFromFile,
@@ -80,7 +82,9 @@ interface NotesViewProps {
   notes: NoteItem[];
   courses: CourseItem[];
   goals: GoalItem[];
-  lifeLessons: LifeLesson[];
+  lifeLessons?: LifeLesson[];
+  projects?: ProjectItem[];
+  studyDecks?: StudyDeckItem[];
   driveFiles: DriveFileItem[];
   googleConnected: boolean;
   focusedNoteId?: string | null;
@@ -90,6 +94,8 @@ interface NotesViewProps {
     collection: NoteCollection;
     content?: string;
     linkedCourseId?: string;
+    linkedModuleId?: string;
+    linkedProjectId?: string;
   }) => Promise<string>;
   onCreateNotesBatch: (inputs: CreateNoteInput[]) => Promise<string[]>;
   onUpdateNote: (
@@ -101,14 +107,35 @@ interface NotesViewProps {
         | 'content'
         | 'collection'
         | 'linkedCourseId'
+        | 'linkedModuleId'
         | 'linkedGoalId'
         | 'linkedLessonId'
+        | 'linkedProjectId'
         | 'driveAttachments'
       >
     >
   ) => Promise<void>;
   onDeleteNote: (noteId: string) => Promise<void>;
   onLogCourseStudyMinutes?: (courseId: string, minutes: number) => Promise<void>;
+  onUpsertStudyDeck?: (input: {
+    deckId?: string;
+    title: string;
+    courseId?: string;
+    moduleId?: string;
+    primaryNoteId?: string;
+    cards: SrsCardItem[];
+    recentAttempts?: StudyAttemptSummary[];
+  }) => Promise<string | void>;
+  onRecordStudyAttempt?: (input: {
+    deckId?: string;
+    title?: string;
+    courseId?: string;
+    moduleId?: string;
+    primaryNoteId?: string;
+    attempt: StudyAttemptSummary;
+    updatedCards?: SrsCardItem[];
+  }) => Promise<string | void>;
+  onMigrateOperatingPrinciples?: () => Promise<void>;
   onPromoteActionToTask: (params: { title: string; note: NoteItem }) => Promise<void>;
   onDistillToLesson: (params: { insight: string; note: NoteItem }) => Promise<void>;
   onOpenNoteInNotebook: (
@@ -126,7 +153,8 @@ export function NotesView({
   notes,
   courses,
   goals,
-  lifeLessons,
+  projects = [],
+  studyDecks,
   driveFiles,
   googleConnected,
   focusedNoteId,
@@ -136,6 +164,9 @@ export function NotesView({
   onUpdateNote,
   onDeleteNote,
   onLogCourseStudyMinutes,
+  onUpsertStudyDeck,
+  onRecordStudyAttempt,
+  onMigrateOperatingPrinciples,
   onPromoteActionToTask,
   onDistillToLesson,
   onOpenNoteInNotebook,
@@ -177,6 +208,7 @@ export function NotesView({
   const [batchImportingDrive, setBatchImportingDrive] = useState(false);
   const [driveImportProgress, setDriveImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [formattingMath, setFormattingMath] = useState(false);
+  const [migratingPrinciples, setMigratingPrinciples] = useState(false);
   const [zenMode, setZenMode] = useState(false);
   const [sidebarHiddenForSplit, setSidebarHiddenForSplit] = useState(false);
   const [studySession, setStudySession] = useState<{
@@ -201,9 +233,37 @@ export function NotesView({
   perNoteModesRef.current = perNoteModes;
   const hydratedNoteIdRef = useRef<string | null>(null);
 
+  const courseById = useMemo(
+    () => new Map(courses.map((c) => [c.id, c])),
+    [courses]
+  );
+
+  const projectById = useMemo(
+    () => new Map(projects.map((p) => [p.id, p])),
+    [projects]
+  );
+
+  const legacyPrinciplesSummary = useMemo(() => {
+    const plan = planOperatingPrinciplesMigration(notes);
+    let directToViveka = 0;
+    let refileToEssays = 0;
+    for (const item of plan) {
+      if (item.action === 'delete-after-lesson') {
+        directToViveka++;
+      } else {
+        refileToEssays++;
+      }
+    }
+    return {
+      total: plan.length,
+      directToViveka,
+      refileToEssays,
+    };
+  }, [notes]);
+
   const validCourseFilterId = useMemo(
-    () => (courseFilterId && courses.some((c) => c.id === courseFilterId) ? courseFilterId : ''),
-    [courseFilterId, courses]
+    () => (courseFilterId && courseById.has(courseFilterId) ? courseFilterId : ''),
+    [courseFilterId, courseById]
   );
 
   const filteredNotes = useMemo(() => {
@@ -379,7 +439,9 @@ export function NotesView({
   const handleNewNote = async () => {
     await flushPendingAutosave();
     const col: NoteCollection =
-      collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
+      collectionFilter === 'All' || collectionFilter === 'Operating Principles'
+        ? 'Course Notes'
+        : collectionFilter;
     const id = await onCreateNote({
       title: 'Untitled Note',
       collection: col,
@@ -388,6 +450,22 @@ export function NotesView({
     });
     setSelectedId(id);
     setModeForNote('write', id);
+  };
+
+  const handleMigratePrinciples = async () => {
+    if (!onMigrateOperatingPrinciples || migratingPrinciples) return;
+    setMigratingPrinciples(true);
+    setUploadError(null);
+    try {
+      await flushPendingAutosave();
+      await onMigrateOperatingPrinciples();
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : 'Failed to migrate Operating Principles notes.'
+      );
+    } finally {
+      setMigratingPrinciples(false);
+    }
   };
 
   const handleFormatNoteEquations = async () => {
@@ -429,7 +507,9 @@ export function NotesView({
     setImportProgress({ done: 0, total: files.length });
     setUploadError(null);
     const col: NoteCollection =
-      collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
+      collectionFilter === 'All' || collectionFilter === 'Operating Principles'
+        ? 'Course Notes'
+        : collectionFilter;
 
     try {
       const results = await runWithConcurrency(
@@ -520,7 +600,9 @@ export function NotesView({
     setImportingDriveId(file.id);
     setUploadError(null);
     const col: NoteCollection =
-      collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
+      collectionFilter === 'All' || collectionFilter === 'Operating Principles'
+        ? 'Course Notes'
+        : collectionFilter;
     try {
       await flushPendingAutosave();
       const exported = await exportDriveDocContent(file.id);
@@ -584,7 +666,9 @@ export function NotesView({
     setDriveImportProgress({ done: 0, total: targets.length });
     setUploadError(null);
     const col: NoteCollection =
-      collectionFilter === 'All' ? 'Course Notes' : collectionFilter;
+      collectionFilter === 'All' || collectionFilter === 'Operating Principles'
+        ? 'Course Notes'
+        : collectionFilter;
 
     try {
       const results = await runWithConcurrency(
@@ -765,16 +849,6 @@ export function NotesView({
                 ? 'Importing...'
                 : 'Upload Note'}
           </button>
-          {activeNote && (
-            <button
-              type="button"
-              onClick={() => setStudySession({ open: true, method: 'blurting' })}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-lg transition-colors whitespace-nowrap shadow-2xs"
-            >
-              <GraduationCap className="w-3.5 h-3.5" />
-              Full Study Session
-            </button>
-          )}
           {notes.length > 1 && (
             <button
               type="button"
@@ -833,55 +907,58 @@ export function NotesView({
         </div>
       )}
 
-      {/* Prominent Full-Screen Active Recall Study Session Launcher */}
-      {activeNote && !zenMode && (
-        <section className="bg-gradient-to-r from-[#EFEAE0]/90 via-[#FFFDF9] to-[#EFEAE0]/85 border border-[#E2DBD0] rounded-2xl p-4 sm:p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4 shadow-[0_2px_12px_rgba(30,34,31,0.03)]">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#A84B2F]">
-              <GraduationCap className="w-4 h-4" />
-              <span>Abhyasa Active Recall Studio · Full-Screen Study Session</span>
+      {/* Legacy Operating Principles Migration Banner */}
+      {legacyPrinciplesSummary.total > 0 && !zenMode && (
+        <section
+          aria-label="Operating Principles migration notice"
+          className="bg-[#FAF7F0] border border-[#E2DBD0] rounded-2xl px-4 py-3.5 sm:px-5 flex flex-col md:flex-row md:items-center justify-between gap-3 shadow-[0_2px_10px_rgba(30,34,31,0.03)]"
+        >
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#2D4A3E]">
+              <Compass className="w-3.5 h-3.5 shrink-0" />
+              <span className="tabular-nums">
+                {legacyPrinciplesSummary.total} legacy{' '}
+                {legacyPrinciplesSummary.total === 1 ? 'note' : 'notes'} in{' '}
+                <span className="text-[#1E221F]">Operating Principles</span>
+              </span>
             </div>
-            <p className="text-xs text-[#5E635C]">
-              Expand <strong className="text-[#1E221F]">{draftTitle || activeNote.title}</strong> (plus sibling course notes) into a dedicated full-screen retrieval arena:
+            <p className="text-xs text-[#5E635C] leading-relaxed text-pretty tabular-nums">
+              Operating Principles now live in Viveka Life Lessons for spaced revisit.{' '}
+              {legacyPrinciplesSummary.directToViveka > 0 && (
+                <span>
+                  <strong className="text-[#1E221F] font-medium">
+                    {legacyPrinciplesSummary.directToViveka}
+                  </strong>{' '}
+                  (&le; 15k chars) will move directly to Viveka
+                  {legacyPrinciplesSummary.refileToEssays > 0 ? ', and ' : '.'}
+                </span>
+              )}
+              {legacyPrinciplesSummary.refileToEssays > 0 && (
+                <span>
+                  <strong className="text-[#1E221F] font-medium">
+                    {legacyPrinciplesSummary.refileToEssays}
+                  </strong>{' '}
+                  (&gt; 15k chars) will be re-filed to{' '}
+                  <strong className="text-[#1E221F] font-medium">Essays &amp; Drafts</strong> with
+                  a linked Viveka summary.
+                </span>
+              )}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {(
-              [
-                { id: 'blurting', label: 'Blurting', icon: PenLine },
-                { id: 'practice-exam', label: 'Mock Exam', icon: BookOpenCheck },
-                { id: 'flashcards', label: 'Spaced Flashcards', icon: Layers },
-                { id: 'feynman', label: 'Feynman Teach', icon: Mic },
-                { id: 'concept-map', label: 'Memory Map', icon: GitFork },
-              ] as {
-                id: ActiveRecallMethodId;
-                label: string;
-                icon: React.ComponentType<{ className?: string }>;
-              }[]
-            ).map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setStudySession({ open: true, method: item.id })}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1E221F] bg-[#FFFDF9] border border-[#E2DBD0] hover:border-[#2D4A3E] hover:bg-[#E5EFE9]/55 rounded-xl transition-colors whitespace-nowrap"
-                >
-                  <Icon className="w-3.5 h-3.5 text-[#2D4A3E]" />
-                  {item.label}
-                </button>
-              );
-            })}
-
-            <button
-              type="button"
-              onClick={() => setStudySession({ open: true, method: 'blurting' })}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl transition-colors whitespace-nowrap"
-            >
-              Launch Study Session →
-            </button>
-          </div>
+          <button
+            type="button"
+            disabled={!onMigrateOperatingPrinciples || migratingPrinciples}
+            onClick={() => void handleMigratePrinciples()}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] active:scale-[0.96] rounded-xl transition-[background-color,transform] whitespace-nowrap shrink-0 disabled:opacity-55"
+          >
+            {migratingPrinciples ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <ArrowRight className="w-3.5 h-3.5" />
+            )}
+            {migratingPrinciples ? 'Migrating...' : 'Migrate to Viveka Life Lessons'}
+          </button>
         </section>
       )}
 
@@ -889,7 +966,7 @@ export function NotesView({
       {!zenMode && (
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          {(['All', ...NOTE_COLLECTIONS] as (NoteCollection | 'All')[]).map((col) => (
+          {(['All', ...ACTIVE_NOTE_COLLECTIONS] as (NoteCollection | 'All')[]).map((col) => (
             <button
               key={col}
               type="button"
@@ -986,6 +1063,10 @@ export function NotesView({
             {filteredNotes.map((n) => {
               const selected = activeNote?.id === n.id;
               const isPinnedRef = referenceNote?.id === n.id;
+              const linkedCourse = n.linkedCourseId ? courseById.get(n.linkedCourseId) : undefined;
+              const linkedProject = n.linkedProjectId
+                ? projectById.get(n.linkedProjectId)
+                : undefined;
               return (
                 <div
                   key={n.id}
@@ -1004,10 +1085,14 @@ export function NotesView({
                   >
                     <p className="text-sm font-medium text-[#1E221F] truncate">{n.title}</p>
                     <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                      {n.linkedCourseId && courses.some((c) => c.id === n.linkedCourseId) && (
+                      {linkedCourse && (
                         <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-[#E5EFE9] text-[#2D4A3E] text-[10px] font-semibold">
-                          {courses.find((c) => c.id === n.linkedCourseId)?.code ||
-                            courses.find((c) => c.id === n.linkedCourseId)?.title}
+                          {linkedCourse.code || linkedCourse.title}
+                        </span>
+                      )}
+                      {linkedProject && (
+                        <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-[#EFEAE0] text-[#5E635C] text-[10px] font-medium truncate max-w-[120px]">
+                          {linkedProject.title}
                         </span>
                       )}
                       <span className="text-xs text-[#5E635C] truncate">
@@ -1086,7 +1171,7 @@ export function NotesView({
             <div className="flex-1 flex flex-col items-center justify-center text-center space-y-3 py-16">
               <h2 className="font-editorial text-xl font-medium">Open a calm page</h2>
               <p className="text-sm text-[#5E635C] max-w-sm">
-                Write course notes, essays, venture specs, or operating principles in clean Markdown with live cloud autosave.
+                Write course notes, essays, venture specs, or meeting notes in clean Markdown with live cloud autosave.
               </p>
               <button
                 type="button"
@@ -1110,7 +1195,12 @@ export function NotesView({
                     }
                     className="px-2.5 py-1 text-xs bg-[#F7F4EC] border border-[#E2DBD0] rounded-md"
                   >
-                    {NOTE_COLLECTIONS.map((c) => (
+                    {activeNote.collection === 'Operating Principles' && (
+                      <option value="Operating Principles" disabled>
+                        Operating Principles (Legacy)
+                      </option>
+                    )}
+                    {ACTIVE_NOTE_COLLECTIONS.map((c) => (
                       <option key={c} value={c}>
                         {c}
                       </option>
@@ -1122,7 +1212,12 @@ export function NotesView({
                     onChange={(e) => {
                       const nextCourseId = e.target.value;
                       void flushPendingAutosave().then(() =>
-                        onUpdateNote(activeNote.id, { linkedCourseId: nextCourseId })
+                        onUpdateNote(activeNote.id, {
+                          linkedCourseId: nextCourseId,
+                          ...(nextCourseId !== (activeNote.linkedCourseId || '')
+                            ? { linkedModuleId: '' }
+                            : {}),
+                        })
                       );
                     }}
                     aria-label="Denote note to course"
@@ -1140,6 +1235,28 @@ export function NotesView({
                     ))}
                   </select>
 
+                  {activeLinkedCourse && activeLinkedCourse.modules.length > 0 && (
+                    <select
+                      value={activeNote.linkedModuleId || ''}
+                      onChange={(e) =>
+                        void onUpdateNote(activeNote.id, { linkedModuleId: e.target.value })
+                      }
+                      aria-label="Link syllabus module"
+                      className={`px-2.5 py-1 text-xs border rounded-md max-w-[180px] transition-colors ${
+                        activeNote.linkedModuleId
+                          ? 'bg-[#E5EFE9] border-[#2D4A3E] text-[#2D4A3E] font-medium'
+                          : 'bg-[#F7F4EC] border-[#E2DBD0] text-[#1E221F]'
+                      }`}
+                    >
+                      <option value="">Link Module...</option>
+                      {activeLinkedCourse.modules.map((mod) => (
+                        <option key={mod.id} value={mod.id}>
+                          {mod.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
                   <select
                     value={activeNote.linkedGoalId || ''}
                     onChange={(e) =>
@@ -1156,21 +1273,27 @@ export function NotesView({
                     ))}
                   </select>
 
-                  <select
-                    value={activeNote.linkedLessonId || ''}
-                    onChange={(e) =>
-                      void onUpdateNote(activeNote.id, { linkedLessonId: e.target.value })
-                    }
-                    aria-label="Link life lesson"
-                    className="px-2.5 py-1 text-xs bg-[#F7F4EC] border border-[#E2DBD0] rounded-md max-w-[160px]"
-                  >
-                    <option value="">Link Lesson...</option>
-                    {lifeLessons.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.title}
-                      </option>
-                    ))}
-                  </select>
+                  {projects.length > 0 && (
+                    <select
+                      value={activeNote.linkedProjectId || ''}
+                      onChange={(e) =>
+                        void onUpdateNote(activeNote.id, { linkedProjectId: e.target.value })
+                      }
+                      aria-label="Link project"
+                      className={`px-2.5 py-1 text-xs border rounded-md max-w-[170px] transition-colors ${
+                        activeNote.linkedProjectId
+                          ? 'bg-[#E5EFE9] border-[#2D4A3E] text-[#2D4A3E] font-medium'
+                          : 'bg-[#F7F4EC] border-[#E2DBD0] text-[#1E221F]'
+                      }`}
+                    >
+                      <option value="">Link Project...</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.title}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 text-xs text-[#5E635C]">
@@ -1226,14 +1349,18 @@ export function NotesView({
                     })}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setStudySession({ open: true, method: 'blurting' })}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-md whitespace-nowrap transition-colors"
-                  >
-                    <GraduationCap className="w-3 h-3" />
-                    Study Sesh
-                  </button>
+                  {(activeNote.collection === 'Course Notes' ||
+                    Boolean(activeNote.linkedCourseId)) && (
+                    <button
+                      type="button"
+                      onClick={() => setStudySession({ open: true, method: 'blurting' })}
+                      title="Open Active Recall study session"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] active:scale-[0.96] rounded-md whitespace-nowrap transition-[background-color,transform]"
+                    >
+                      <GraduationCap className="w-3 h-3" />
+                      Study
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1738,6 +1865,9 @@ export function NotesView({
             linkedCourse={courses.find((c) => c.id === activeNote.linkedCourseId)}
             showDevanagari={showDevanagari}
             initialMethod={studySession.method}
+            studyDecks={studyDecks}
+            onUpsertStudyDeck={onUpsertStudyDeck}
+            onRecordStudyAttempt={onRecordStudyAttempt}
             onLogCourseMinutes={onLogCourseStudyMinutes}
             onSaveRevisionAsNote={async (revTitle, revContent) => {
               const createdId = await onCreateNote({
@@ -1745,6 +1875,8 @@ export function NotesView({
                 collection: activeNote.collection,
                 content: revContent,
                 linkedCourseId: activeNote.linkedCourseId || undefined,
+                linkedModuleId: activeNote.linkedModuleId || undefined,
+                linkedProjectId: activeNote.linkedProjectId || undefined,
               });
               setModeForNote('read', createdId);
             }}

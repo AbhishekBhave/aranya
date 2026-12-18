@@ -2,12 +2,14 @@ import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
+  ACTIVE_NOTE_COLLECTIONS,
   LIFE_PILLARS,
-  NOTE_COLLECTIONS,
+  type ActiveNoteCollection,
   type CourseItem,
   type GoalItem,
   type LifePillar,
   type NoteCollection,
+  type ProjectItem,
 } from '../types/aranya';
 import { getTodayKey } from '../lib/firestore';
 import { AnimatedModal } from './MotionPrimitives';
@@ -18,6 +20,7 @@ interface QuickAddModalProps {
   defaultKind?: QuickAddKind;
   goals: GoalItem[];
   courses: CourseItem[];
+  projects?: ProjectItem[];
   powerAutomateTodoConfigured?: boolean;
   powerAutomateCalendarConfigured?: boolean;
   onCreateTask: (input: {
@@ -27,6 +30,7 @@ interface QuickAddModalProps {
     dueDate?: string;
     goalId?: string;
     courseId?: string;
+    projectId?: string;
     pushToMicrosoftTodo?: boolean;
   }) => Promise<void>;
   onCreateBlock: (input: {
@@ -65,6 +69,7 @@ interface QuickAddModalProps {
     collection: NoteCollection;
     content: string;
     linkedCourseId?: string;
+    linkedProjectId?: string;
   }) => Promise<void>;
   onClose: () => void;
 }
@@ -73,6 +78,7 @@ export function QuickAddModal({
   defaultKind = 'task',
   goals,
   courses,
+  projects,
   powerAutomateTodoConfigured = false,
   powerAutomateCalendarConfigured = false,
   onCreateTask,
@@ -91,7 +97,7 @@ export function QuickAddModal({
   const [taskHorizon, setTaskHorizon] = useState<'today' | 'week' | 'backlog'>('today');
   const [goalHorizon, setGoalHorizon] = useState<'quarterly' | 'yearly'>('quarterly');
   const [courseKind, setCourseKind] = useState<'course' | 'skill'>('course');
-  const [collection, setCollection] = useState<NoteCollection>('Course Notes');
+  const [collection, setCollection] = useState<ActiveNoteCollection>('Course Notes');
   const [dueDate, setDueDate] = useState('');
   const [startTime, setStartTime] = useState('09:00');
   const [durationMins, setDurationMins] = useState(90);
@@ -99,6 +105,7 @@ export function QuickAddModal({
   const [revisitDays, setRevisitDays] = useState(30);
   const [linkedGoalId, setLinkedGoalId] = useState('');
   const [linkedCourseId, setLinkedCourseId] = useState('');
+  const [linkedProjectId, setLinkedProjectId] = useState('');
   const [pushToMicrosoftTodo, setPushToMicrosoftTodo] = useState(false);
   const [pushToOutlookCalendar, setPushToOutlookCalendar] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -116,6 +123,7 @@ export function QuickAddModal({
           dueDate: dueDate || undefined,
           goalId: linkedGoalId || undefined,
           courseId: linkedCourseId || undefined,
+          projectId: linkedProjectId || undefined,
           pushToMicrosoftTodo: powerAutomateTodoConfigured && pushToMicrosoftTodo,
         });
       } else if (kind === 'block') {
@@ -159,6 +167,7 @@ export function QuickAddModal({
           collection,
           content: notesText,
           linkedCourseId: linkedCourseId || undefined,
+          linkedProjectId: linkedProjectId || undefined,
         });
       }
       onClose();
@@ -310,10 +319,10 @@ export function QuickAddModal({
                   <label className="block text-xs font-medium text-[#5E635C] mb-1.5">Collection</label>
                   <select
                     value={collection}
-                    onChange={(e) => setCollection(e.target.value as NoteCollection)}
+                    onChange={(e) => setCollection(e.target.value as ActiveNoteCollection)}
                     className="w-full px-3 py-2 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
                   >
-                    {NOTE_COLLECTIONS.map((c) => (
+                    {ACTIVE_NOTE_COLLECTIONS.map((c) => (
                       <option key={c} value={c}>
                         {c}
                       </option>
@@ -401,6 +410,27 @@ export function QuickAddModal({
             )}
           </div>
 
+          {kind === 'note' && projects && projects.length > 0 && (
+            <div>
+              <label className="block text-xs font-medium text-[#5E635C] mb-1.5">
+                Link Project / Venture (optional)
+              </label>
+              <select
+                value={linkedProjectId}
+                onChange={(e) => setLinkedProjectId(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
+              >
+                <option value="">None</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title}
+                    {p.status !== 'active' ? ` (${p.status})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {(kind === 'task' || kind === 'block' || kind === 'goal') && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -465,6 +495,27 @@ export function QuickAddModal({
                   </select>
                 </div>
               )}
+            </div>
+          )}
+
+          {kind === 'task' && projects && projects.length > 0 && (
+            <div>
+              <label className="block text-xs font-medium text-[#5E635C] mb-1.5">
+                Link Project / Venture (optional)
+              </label>
+              <select
+                value={linkedProjectId}
+                onChange={(e) => setLinkedProjectId(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
+              >
+                <option value="">None</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title}
+                    {p.status !== 'active' ? ` (${p.status})` : ''}
+                  </option>
+                ))}
+              </select>
             </div>
           )}
 

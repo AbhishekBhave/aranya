@@ -5,8 +5,10 @@ import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import {
   BookOpen,
   Compass,
+  Feather,
   FileText,
   Focus,
+  FolderKanban,
   Link2,
   Menu,
   Plus,
@@ -23,7 +25,9 @@ import {
 } from './lib/firebase';
 import {
   acknowledgeResetBreak,
+  addProjectFocusMinutes,
   addTaskFocusMinutes,
+  appendCardsToStudyDeck,
   createAiChat,
   createCourse,
   createFocusBlock,
@@ -32,21 +36,29 @@ import {
   createNote,
   createNotesBatch,
   createNotebook,
+  createProject,
   createTask,
+  DEFAULT_HABITS,
   deleteAiChat,
   deleteCourse,
   deleteGoal,
   deleteLifeLesson,
   deleteNote,
   deleteNotebook,
+  deleteProject,
   deleteTask,
   ensureUserProfile,
   getTodayKey,
   makeSafeId,
+  migrateOperatingPrinciplesToLessons,
+  recordStudyAttempt,
+  renameAiChat,
+  renameNotebook,
   reviewLifeLesson,
   runDailyTaskRollover,
   saveImportedEvents,
   saveSandhyaReflection,
+  saveWeeklyReview,
   subscribeAiChats,
   subscribeCourses,
   subscribeDailyLogs,
@@ -57,7 +69,10 @@ import {
   subscribeNotebooks,
   subscribeNotes,
   subscribeProfile,
+  subscribeProjects,
+  subscribeStudyDecks,
   subscribeTasks,
+  subscribeWeeklyReviews,
   toggleDailyHabit,
   togglePinLifeLesson,
   toggleTaskStatus,
@@ -65,19 +80,23 @@ import {
   updateAiChatMessages,
   updateCourseModules,
   updateCourseStudyMinutes,
+  updateDailyLogReflection,
   updateFocusBlockStatus,
   updateGoalEffortBlocks,
   updateGoalMilestones,
+  updateLifeLesson,
   updateNote,
   updateNotebookArtifacts,
   updateNotebookMessages,
   updateNotebookSources,
   updateProfilePreferences,
+  updateProject,
   updateReleasedTriageIds,
   updateSankalpaIds,
   updateSchoolSyncEmail,
   updateTaskDetails,
   updateTaskSchedule,
+  upsertStudyDeck,
 } from './lib/firestore';
 import { getMsUntilNextLocalMidnight } from './lib/taskRollover';
 import {
@@ -88,8 +107,10 @@ import {
   formatCourseLabel,
   reconcileCourseNotebookSources,
 } from './lib/courseNotebookSync';
+import { getCanonicalStudyDeckId } from './lib/studyDeckSync';
 import {
   createGoogleCalendarEvent,
+  generateWeeklyJournalSynthesis,
   pushEventToOutlookCalendarWebhook,
   pushTaskToMicrosoftTodoWebhook,
   runMicrosoftEmailSync,
@@ -114,9 +135,13 @@ import type {
   NoteItem,
   NotebookItem,
   PendingConfirmation,
+  ProjectItem,
+  ProposedWorkspaceAction,
+  StudyDeckItem,
   TaskItem,
   ToastNotice,
   UserProfile,
+  WeeklyReviewItem,
 } from './types/aranya';
 import { BinduMark, GoogleLogoSvg, LotusDivider } from './components/SacredMotifs';
 import { ARANYA_SPRING, PageTransition } from './components/MotionPrimitives';
@@ -126,9 +151,11 @@ import { SandhyaModal } from './components/SandhyaModal';
 import { QuickAddModal } from './components/QuickAddModal';
 import { TodayView } from './views/TodayView';
 import { PlanningView } from './views/PlanningView';
+import { ProjectsVenturesView } from './views/ProjectsVenturesView';
 import { StudyWisdomView } from './views/StudyWisdomView';
 import { NotesView } from './views/NotesView';
 import { NotebookChatView } from './views/NotebookChatView';
+import { JournalReviewView } from './views/JournalReviewView';
 import { IntegrationsView } from './views/IntegrationsView';
 
 const NAV_ITEMS: {
@@ -139,9 +166,11 @@ const NAV_ITEMS: {
 }[] = [
   { id: 'today', label: 'Today', devanagari: 'संकल्प', icon: Sun },
   { id: 'planning', label: 'Planning', devanagari: 'दृष्टि', icon: Compass },
+  { id: 'projects', label: 'Projects', devanagari: 'कर्म', icon: FolderKanban },
   { id: 'study', label: 'Study & Wisdom', devanagari: 'अभ्यास', icon: BookOpen },
   { id: 'notes', label: 'Notes', devanagari: 'लेखन', icon: FileText },
   { id: 'notebook', label: 'Notebook & Chat', devanagari: 'ज्ञान', icon: Sparkles },
+  { id: 'journal', label: 'Journal', devanagari: 'स्मृति', icon: Feather },
   { id: 'integrations', label: 'Integrations', devanagari: 'संयोग', icon: Link2 },
 ];
 
@@ -209,6 +238,9 @@ export default function App() {
   const [aiChats, setAiChats] = useState<AiChatThread[]>([]);
   const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
   const [importedEvents, setImportedEvents] = useState<ImportedEvent[]>([]);
+  const [studyDecks, setStudyDecks] = useState<StudyDeckItem[]>([]);
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [weeklyReviews, setWeeklyReviews] = useState<WeeklyReviewItem[]>([]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -261,6 +293,9 @@ export default function App() {
         setAiChats([]);
         setDailyLogs([]);
         setImportedEvents([]);
+        setStudyDecks([]);
+        setProjects([]);
+        setWeeklyReviews([]);
       }
     });
     return () => {
@@ -297,6 +332,9 @@ export default function App() {
       subscribeAiChats(uid, setAiChats),
       subscribeDailyLogs(uid, setDailyLogs),
       subscribeImportedEvents(uid, setImportedEvents),
+      subscribeStudyDecks(uid, setStudyDecks),
+      subscribeProjects(uid, setProjects),
+      subscribeWeeklyReviews(uid, setWeeklyReviews),
     ];
     return () => {
       for (const u of unsubs) u();
@@ -846,9 +884,29 @@ export default function App() {
           );
         }
       }
+      if (block.linkedProjectId) {
+        const project = projects.find((p) => p.id === block.linkedProjectId);
+        if (project) {
+          await addProjectFocusMinutes(
+            user.uid,
+            project.id,
+            project.focusMinutesLogged + elapsedMins
+          );
+          if (project.linkedGoalId && block.linkedGoalId !== project.linkedGoalId) {
+            const linkedGoal = goals.find((g) => g.id === project.linkedGoalId);
+            if (linkedGoal) {
+              await updateGoalEffortBlocks(
+                user.uid,
+                linkedGoal.id,
+                linkedGoal.completedFocusBlocks + 1
+              );
+            }
+          }
+        }
+      }
       showToast(`Logged ${elapsedMins}m Ekagrata block.`, 'success');
     },
-    [user, tasks, goals, courses, showToast]
+    [user, tasks, goals, courses, projects, showToast]
   );
 
   const syncCourseNotebookImmediately = useCallback(
@@ -899,8 +957,10 @@ export default function App() {
           | 'content'
           | 'collection'
           | 'linkedCourseId'
+          | 'linkedModuleId'
           | 'linkedGoalId'
           | 'linkedLessonId'
+          | 'linkedProjectId'
           | 'driveAttachments'
         >
       >
@@ -1307,6 +1367,7 @@ export default function App() {
                   linkedTaskId: task.id,
                   linkedGoalId: task.goalId,
                   linkedCourseId: task.courseId,
+                  linkedProjectId: task.projectId,
                 });
                 setFocusOverlay({
                   open: true,
@@ -1323,6 +1384,7 @@ export default function App() {
                     linkedTaskId: task.id,
                     linkedGoalId: task.goalId,
                     linkedCourseId: task.courseId,
+                    linkedProjectId: task.projectId,
                     resetBreakCompleted: false,
                   },
                 });
@@ -1411,6 +1473,96 @@ export default function App() {
             </PageTransition>
           )}
 
+          {activeNav === 'projects' && (
+            <PageTransition key="projects">
+            <ProjectsVenturesView
+              showDevanagari={showDevanagari}
+              projects={projects}
+              goals={goals}
+              tasks={tasks}
+              notes={notes}
+              sankalpaIds={profile?.sankalpaIds || []}
+              onCreateProject={async (input) => {
+                const id = await createProject(user.uid, input);
+                showToast(`Created project "${input.title}".`, 'success');
+                return id;
+              }}
+              onUpdateProject={async (projectId, patch) => {
+                await updateProject(user.uid, projectId, patch);
+              }}
+              onDeleteProject={async (projectId) => {
+                await deleteProject(user.uid, projectId);
+                showToast('Project deleted.');
+              }}
+              onStartFocusForProject={async (project) => {
+                const nowTime = new Date().toTimeString().slice(0, 5);
+                const id = await createFocusBlock(user.uid, {
+                  title: project.title,
+                  dateKey: todayKey,
+                  startTime: nowTime,
+                  durationMins: 90,
+                  linkedProjectId: project.id,
+                  linkedGoalId: project.linkedGoalId,
+                });
+                setFocusOverlay({
+                  open: true,
+                  minimized: false,
+                  persistedSession: null,
+                  block: {
+                    id,
+                    ownerId: user.uid,
+                    title: project.title,
+                    dateKey: todayKey,
+                    startTime: nowTime,
+                    durationMins: 90,
+                    status: 'active',
+                    linkedProjectId: project.id,
+                    linkedGoalId: project.linkedGoalId,
+                    resetBreakCompleted: false,
+                  },
+                });
+              }}
+              onCreateProjectTask={async ({ title, project, dueDate }) => {
+                await createTask(user.uid, {
+                  title,
+                  horizon: dueDate && dueDate > todayKey ? 'week' : 'today',
+                  pillar: project.pillar,
+                  projectId: project.id,
+                  goalId: project.linkedGoalId || undefined,
+                  dueDate,
+                });
+                showToast(`Added task to "${project.title}".`, 'success');
+              }}
+              onToggleTask={handleTogglePersonalTask}
+              onToggleSankalpa={handleToggleSankalpa}
+              onOpenNote={(noteId) => {
+                setFocusedNoteId(noteId);
+                setActiveNav('notes');
+              }}
+              onCreateProjectNote={async (project, collection, title) => {
+                const noteId = await createNote(user.uid, {
+                  title,
+                  collection,
+                  content: '',
+                  linkedProjectId: project.id,
+                  linkedGoalId: project.linkedGoalId || undefined,
+                });
+                setFocusedNoteId(noteId);
+                setActiveNav('notes');
+                showToast(`Created "${title}" for ${project.title}.`, 'success');
+              }}
+              onLinkNoteToProject={async (noteId, projectId) => {
+                await updateNote(user.uid, noteId, { linkedProjectId: projectId });
+                showToast('Linked note to project.', 'success');
+              }}
+              onUnlinkNoteFromProject={async (noteId) => {
+                await updateNote(user.uid, noteId, { linkedProjectId: '' });
+                showToast('Unlinked note from project.');
+              }}
+            />
+            </PageTransition>
+          )}
+
           {activeNav === 'study' && (
             <PageTransition key="study">
             <StudyWisdomView
@@ -1419,6 +1571,8 @@ export default function App() {
               lifeLessons={lifeLessons}
               notes={notes}
               notebooks={notebooks}
+              studyDecks={studyDecks}
+              dailyLogs={dailyLogs}
               focusedCourseId={focusedStudyCourseId}
               onConsumeFocusedCourseId={() => setFocusedStudyCourseId(null)}
               canvasCourses={feed?.canvasCourses || []}
@@ -1471,9 +1625,106 @@ export default function App() {
               onUnlinkNoteFromCourse={(noteId) =>
                 handleUpdateNoteWithCourseSync(noteId, { linkedCourseId: '' })
               }
+              onUpsertStudyDeck={async (input) => {
+                await upsertStudyDeck(user.uid, input);
+              }}
+              onRecordStudyAttempt={async (deckId, attempt) => {
+                const existingDeck = studyDecks.find((d) => d.id === deckId);
+                await recordStudyAttempt(user.uid, {
+                  deckId,
+                  title: existingDeck?.title,
+                  courseId: existingDeck?.courseId,
+                  moduleId: existingDeck?.moduleId,
+                  primaryNoteId: existingDeck?.primaryNoteId,
+                  attempt: {
+                    id: makeSafeId('att'),
+                    ...attempt,
+                    completedAtIso: new Date().toISOString(),
+                  },
+                });
+              }}
+              onLogCourseStudyMinutes={async (courseId, mins) => {
+                const course = courses.find((c) => c.id === courseId);
+                if (!course) return;
+                await updateCourseStudyMinutes(
+                  user.uid,
+                  course.id,
+                  course.studyMinutesLogged + mins
+                );
+                showToast(
+                  `Logged ${mins}m active-recall study to ${course.code || course.title}.`,
+                  'success'
+                );
+              }}
+              onSaveRevisionAsNote={async (title, content, courseId) => {
+                const noteId = await createNote(user.uid, {
+                  title,
+                  content,
+                  collection: 'Course Notes',
+                  linkedCourseId: courseId || undefined,
+                });
+                if (courseId) {
+                  const targetCourse = courses.find((c) => c.id === courseId);
+                  if (targetCourse) {
+                    const projected: NoteItem = {
+                      id: noteId,
+                      ownerId: user.uid,
+                      title,
+                      content,
+                      collection: 'Course Notes',
+                      linkedCourseId: courseId,
+                      driveAttachments: [],
+                    };
+                    await syncCourseNotebookImmediately(targetCourse, [projected, ...notes]);
+                  }
+                }
+                showToast(`Saved "${title}" to Course Notes.`, 'success');
+              }}
+              onPromoteCanvasDeadlineToTask={async (ext, course, pinAsSankalpa = false) => {
+                const existing = tasks.find(
+                  (t) =>
+                    t.externalRef?.source === ext.source && t.externalRef?.externalId === ext.id
+                );
+                const taskId =
+                  existing?.id ||
+                  (await createTask(user.uid, {
+                    title: ext.title,
+                    notes: ext.notes,
+                    horizon: 'today',
+                    pillar: course.pillar || 'Vidya',
+                    dueDate: ext.dueDate,
+                    courseId: course.id,
+                    externalRef: {
+                      source: ext.source,
+                      externalId: ext.id,
+                      url: ext.url,
+                      courseLabel: ext.courseLabel || course.code || course.title,
+                      listId: ext.listId,
+                    },
+                  }));
+                if (existing && !existing.courseId) {
+                  await updateTaskDetails(user.uid, existing.id, { courseId: course.id });
+                }
+                if (pinAsSankalpa) {
+                  if ((profile?.sankalpaIds || []).includes(taskId)) {
+                    showToast('Already pinned to Today’s Sankalpas.');
+                  } else {
+                    await handleToggleSankalpa(taskId);
+                  }
+                } else {
+                  showToast(`Added "${ext.title}" to Today.`, 'success');
+                }
+              }}
               onCreateLesson={async (input) => {
-                await createLifeLesson(user.uid, input);
+                await createLifeLesson(user.uid, {
+                  ...input,
+                  sourceKind: input.sourceKind,
+                });
                 showToast('Saved to Viveka Life Lessons.', 'success');
+              }}
+              onUpdateLesson={async (lessonId, patch) => {
+                await updateLifeLesson(user.uid, lessonId, patch);
+                showToast('Updated Viveka life lesson.', 'success');
               }}
               onReviewLesson={async (lesson) => {
                 await reviewLifeLesson(user.uid, lesson.id, lesson.revisitIntervalDays);
@@ -1502,6 +1753,8 @@ export default function App() {
               courses={courses}
               goals={goals}
               lifeLessons={lifeLessons}
+              projects={projects}
+              studyDecks={studyDecks}
               driveFiles={feed?.driveFiles || []}
               googleConnected={Boolean(feed?.health.google.connected)}
               focusedNoteId={focusedNoteId}
@@ -1518,6 +1771,8 @@ export default function App() {
                       content: input.content || '',
                       collection: input.collection,
                       linkedCourseId: input.linkedCourseId,
+                      linkedModuleId: input.linkedModuleId,
+                      linkedProjectId: input.linkedProjectId,
                       driveAttachments: [],
                     };
                     await syncCourseNotebookImmediately(targetCourse, [projected, ...notes]);
@@ -1570,6 +1825,28 @@ export default function App() {
               onDeleteNote={async (noteId) => {
                 await deleteNote(user.uid, noteId);
                 showToast('Note deleted.');
+              }}
+              onUpsertStudyDeck={(input) => upsertStudyDeck(user.uid, input)}
+              onRecordStudyAttempt={(input) => recordStudyAttempt(user.uid, input)}
+              onMigrateOperatingPrinciples={async () => {
+                const res = await migrateOperatingPrinciplesToLessons(user.uid, notes);
+                if (res.migratedCount === 0) {
+                  showToast('No legacy Operating Principles notes found to migrate.');
+                  return;
+                }
+                const parts: string[] = [];
+                if (res.deletedCount > 0) {
+                  parts.push(`${res.deletedCount} moved to Viveka`);
+                }
+                if (res.refiledCount > 0) {
+                  parts.push(`${res.refiledCount} long-form refiled to Essays & Drafts`);
+                }
+                showToast(
+                  `Migrated ${res.migratedCount} Operating Principle${
+                    res.migratedCount === 1 ? '' : 's'
+                  } (${parts.join(' · ')}).`,
+                  'success'
+                );
               }}
               onLogCourseStudyMinutes={async (courseId, mins) => {
                 const course = courses.find((c) => c.id === courseId);
@@ -1693,9 +1970,11 @@ export default function App() {
               aiChats={aiChats}
               notes={notes}
               courses={courses}
+              projects={projects}
               lifeLessons={lifeLessons}
               goals={goals}
               tasks={tasks}
+              dailyLogs={dailyLogs}
               sankalpaIds={profile?.sankalpaIds || []}
               externalTriage={feed?.triage || []}
               driveFiles={feed?.driveFiles || []}
@@ -1703,6 +1982,10 @@ export default function App() {
               selectedNotebookId={selectedNotebookId}
               onSelectNotebookId={setSelectedNotebookId}
               onCreateNotebook={(title) => createNotebook(user.uid, { title })}
+              onRenameNotebook={async (notebookId, title) => {
+                await renameNotebook(user.uid, notebookId, title);
+                showToast('Notebook renamed.', 'success');
+              }}
               onUpdateNotebookSources={(id, sources) =>
                 updateNotebookSources(user.uid, id, sources)
               }
@@ -1745,12 +2028,52 @@ export default function App() {
                   }
                 }
                 showToast(`Saved "${title}" to Notes.`, 'success');
+                return noteId;
+              }}
+              onOpenNoteFromCitation={(noteId) => {
+                setFocusedNoteId(noteId);
+                setActiveNav('notes');
+              }}
+              onExportFlashcardsToStudyDeck={async ({ notebook, artifact }) => {
+                const cards = artifact.flashcards || [];
+                if (cards.length === 0) return;
+                const deckId = getCanonicalStudyDeckId({
+                  courseId: notebook.linkedCourseId,
+                  noteId: notebook.id,
+                });
+                const linkedCourse = notebook.linkedCourseId
+                  ? courses.find((c) => c.id === notebook.linkedCourseId)
+                  : undefined;
+                const deckTitle = linkedCourse
+                  ? formatCourseLabel(linkedCourse)
+                  : notebook.title || artifact.title || 'Notebook Study Deck';
+                const res = await appendCardsToStudyDeck(user.uid, {
+                  deckId,
+                  title: deckTitle,
+                  courseId: notebook.linkedCourseId || undefined,
+                  incomingCards: cards.map((fc) => ({
+                    front: fc.front,
+                    back: fc.back,
+                    topic: artifact.title || notebook.title || 'Notebook',
+                    sourceRef: fc.sourceRef,
+                  })),
+                });
+                showToast(
+                  res.addedCount > 0
+                    ? `Added ${res.addedCount} flashcard${res.addedCount === 1 ? '' : 's'} to "${deckTitle}" (${res.totalCount} total).`
+                    : `All flashcards already in "${deckTitle}" (${res.totalCount} total).`,
+                  'success'
+                );
               }}
               onCreateTaskFromChat={async (title) => {
                 await createTask(user.uid, { title, pillar: 'Vidya', horizon: 'today' });
                 showToast(`Created task "${title.slice(0, 40)}..."`, 'success');
               }}
               onCreateChat={(title) => createAiChat(user.uid, title, true)}
+              onRenameChat={async (chatId, title) => {
+                await renameAiChat(user.uid, chatId, title);
+                showToast('Chat thread renamed.', 'success');
+              }}
               onUpdateChatMessages={(id, messages, title) =>
                 updateAiChatMessages(user.uid, id, messages, title)
               }
@@ -1761,7 +2084,138 @@ export default function App() {
                 await deleteAiChat(user.uid, id);
                 showToast('Chat thread deleted.');
               }}
+              onApplyProposedAction={async (action: ProposedWorkspaceAction) => {
+                if (action.kind === 'create_task') {
+                  await createTask(user.uid, {
+                    title: action.title,
+                    notes: action.notes,
+                    horizon: action.horizon || 'today',
+                    pillar: action.pillar || 'Vidya',
+                    dueDate: action.dueDate,
+                    goalId: action.goalId,
+                    courseId: action.courseId,
+                    projectId: action.projectId,
+                  });
+                  showToast(`Created task "${action.title.slice(0, 44)}".`, 'success');
+                } else if (action.kind === 'schedule_focus_block') {
+                  await createFocusBlock(user.uid, {
+                    title: action.title,
+                    dateKey: action.dateKey || todayKey,
+                    startTime: action.startTime,
+                    durationMins: action.durationMins,
+                    linkedTaskId: action.linkedTaskId,
+                    linkedGoalId: action.linkedGoalId,
+                    linkedCourseId: action.linkedCourseId,
+                    linkedProjectId: action.linkedProjectId,
+                  });
+                  showToast(
+                    `Scheduled ${action.durationMins}m focus block "${action.title.slice(0, 40)}".`,
+                    'success'
+                  );
+                } else if (action.kind === 'save_life_lesson') {
+                  await createLifeLesson(user.uid, {
+                    title: action.title,
+                    insight: action.insight,
+                    context: action.context,
+                    pillar: action.pillar,
+                    sourceKind: action.sourceKind,
+                    revisitIntervalDays: action.revisitIntervalDays ?? 30,
+                  });
+                  showToast(
+                    `Saved "${action.title.slice(0, 44)}" to Viveka Life Lessons.`,
+                    'success'
+                  );
+                } else if (action.kind === 'create_note') {
+                  const noteId = await createNote(user.uid, {
+                    title: action.title,
+                    content: action.content,
+                    collection: action.collection || 'Course Notes',
+                    linkedCourseId: action.linkedCourseId,
+                    linkedModuleId: action.linkedModuleId,
+                    linkedGoalId: action.linkedGoalId,
+                    linkedProjectId: action.linkedProjectId,
+                  });
+                  if (action.linkedCourseId) {
+                    const targetCourse = courses.find((c) => c.id === action.linkedCourseId);
+                    if (targetCourse) {
+                      const projected: NoteItem = {
+                        id: noteId,
+                        ownerId: user.uid,
+                        title: action.title,
+                        content: action.content,
+                        collection: action.collection || 'Course Notes',
+                        linkedCourseId: action.linkedCourseId,
+                        linkedModuleId: action.linkedModuleId,
+                        linkedGoalId: action.linkedGoalId,
+                        linkedProjectId: action.linkedProjectId,
+                        driveAttachments: [],
+                      };
+                      await syncCourseNotebookImmediately(targetCourse, [projected, ...notes]);
+                    }
+                  }
+                  showToast(`Saved note "${action.title.slice(0, 44)}".`, 'success');
+                }
+              }}
               onNotify={(msg, tone) => showToast(msg, tone)}
+            />
+            </PageTransition>
+          )}
+
+          {activeNav === 'journal' && (
+            <PageTransition key="journal">
+            <JournalReviewView
+              showDevanagari={showDevanagari}
+              todayKey={todayKey}
+              habits={profile?.habits || DEFAULT_HABITS}
+              dailyLogs={dailyLogs}
+              tasks={tasks}
+              focusBlocks={focusBlocks}
+              weeklyReviews={weeklyReviews}
+              onSaveDailyReflection={async (dateKey, reflection, gratitude) => {
+                const existingLog = dailyLogs.find((d) => d.dateKey === dateKey);
+                await updateDailyLogReflection(
+                  user.uid,
+                  dateKey,
+                  existingLog,
+                  reflection,
+                  gratitude,
+                  true
+                );
+                showToast(`Saved reflection for ${dateKey}.`, 'success');
+              }}
+              onDistillToLesson={async (input) => {
+                await createLifeLesson(user.uid, {
+                  ...input,
+                  sourceKind: 'reflection',
+                  revisitIntervalDays: 30,
+                });
+                showToast('Distilled reflection into Viveka Life Lessons.', 'success');
+              }}
+              onSaveWeeklyReview={async (input) => {
+                await saveWeeklyReview(user.uid, input);
+                showToast('Weekly review saved.', 'success');
+              }}
+              onSynthesizeWeek={async (payload) => {
+                const res = await generateWeeklyJournalSynthesis(payload);
+                return res.synthesis;
+              }}
+              onSeedWeeklyTasks={async (titles) => {
+                let count = 0;
+                for (const title of titles) {
+                  const clean = title.trim();
+                  if (!clean) continue;
+                  await createTask(user.uid, {
+                    title: clean,
+                    horizon: 'week',
+                    pillar: 'Karma',
+                  });
+                  count++;
+                }
+                showToast(
+                  `Seeded ${count} task${count === 1 ? '' : 's'} into This Week.`,
+                  'success'
+                );
+              }}
             />
             </PageTransition>
           )}
@@ -1815,6 +2269,9 @@ export default function App() {
           showDevanagari={showDevanagari}
           onStartAdHocBlock={async (params) => {
             const nowTime = new Date().toTimeString().slice(0, 5);
+            const chosenTask = params.linkedTaskId
+              ? tasks.find((t) => t.id === params.linkedTaskId)
+              : undefined;
             const id = await createFocusBlock(user.uid, {
               title: params.title,
               dateKey: todayKey,
@@ -1823,6 +2280,7 @@ export default function App() {
               linkedTaskId: params.linkedTaskId,
               linkedGoalId: params.linkedGoalId,
               linkedCourseId: params.linkedCourseId,
+              linkedProjectId: chosenTask?.projectId,
             });
             return {
               id,
@@ -1835,6 +2293,7 @@ export default function App() {
               linkedTaskId: params.linkedTaskId,
               linkedGoalId: params.linkedGoalId,
               linkedCourseId: params.linkedCourseId,
+              linkedProjectId: chosenTask?.projectId,
               resetBreakCompleted: false,
             };
           }}
@@ -1884,6 +2343,7 @@ export default function App() {
         <QuickAddModal
           goals={goals}
           courses={courses}
+          projects={projects}
           powerAutomateTodoConfigured={canSendSchoolTodo}
           powerAutomateCalendarConfigured={canSendSchoolEvent}
           onCreateTask={async ({ pushToMicrosoftTodo, ...input }) => {
@@ -1900,6 +2360,7 @@ export default function App() {
                 dueDate: input.dueDate,
                 goalId: input.goalId,
                 courseId: input.courseId,
+                projectId: input.projectId,
                 focusMinutesLogged: 0,
               });
             }
@@ -1946,6 +2407,7 @@ export default function App() {
                   content: input.content || '',
                   collection: input.collection,
                   linkedCourseId: input.linkedCourseId,
+                  linkedProjectId: input.linkedProjectId,
                   driveAttachments: [],
                 };
                 await syncCourseNotebookImmediately(targetCourse, [projected, ...notes]);

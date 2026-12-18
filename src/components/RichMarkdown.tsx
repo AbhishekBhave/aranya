@@ -3,9 +3,10 @@ import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkMath from 'remark-math';
 import remarkGfm from 'remark-gfm';
 import rehypeKatex from 'rehype-katex';
-import { Download, Maximize2, X } from 'lucide-react';
+import { BookOpen, Download, Maximize2, X } from 'lucide-react';
 import 'katex/dist/katex.min.css';
 import { normalizeMathDelimiters } from '../lib/mathMarkdown';
+import { ARANYA_CITE_PREFIX, injectCitationLinks } from '../lib/notebookCitations';
 
 export { normalizeMathDelimiters };
 
@@ -13,6 +14,7 @@ function safeUrlTransform(url: string): string {
   const trimmed = url.trim();
   if (
     trimmed.startsWith('/api/gemini/images/') ||
+    trimmed.startsWith(ARANYA_CITE_PREFIX) ||
     /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)
   ) {
     return trimmed;
@@ -24,11 +26,18 @@ interface RichMarkdownProps {
   children: string;
   className?: string;
   compact?: boolean;
+  onCitationClick?: (sourceTitle: string) => void;
 }
 
-export function RichMarkdown({ children, className = '', compact = false }: RichMarkdownProps) {
+export function RichMarkdown({
+  children,
+  className = '',
+  compact = false,
+  onCitationClick,
+}: RichMarkdownProps) {
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
-  const normalized = normalizeMathDelimiters(children || '');
+  const mathNormalized = normalizeMathDelimiters(children || '');
+  const normalized = onCitationClick ? injectCitationLinks(mathNormalized) : mathNormalized;
 
   return (
     <>
@@ -47,6 +56,41 @@ export function RichMarkdown({ children, className = '', compact = false }: Rich
           ]}
           urlTransform={safeUrlTransform}
           components={{
+            a: ({ href, children: linkChildren }) => {
+              if (onCitationClick && href?.startsWith(ARANYA_CITE_PREFIX)) {
+                const rawEncoded = href.slice(ARANYA_CITE_PREFIX.length);
+                let sourceTitle = rawEncoded;
+                try {
+                  sourceTitle = decodeURIComponent(rawEncoded);
+                } catch {
+                  sourceTitle = rawEncoded;
+                }
+                return (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCitationClick(sourceTitle);
+                    }}
+                    title={`Inspect source: ${sourceTitle}`}
+                    className="bg-[#E5EFE9] text-[#2D4A3E] hover:bg-[#D5E6DC] active:scale-[0.96] border border-[#2D4A3E]/25 rounded-md px-1.5 py-0.5 text-[11px] font-medium mx-0.5 inline-flex items-center gap-1 align-baseline cursor-pointer transition-[background-color,transform] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2D4A3E]"
+                  >
+                    <BookOpen className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                    <span>{linkChildren}</span>
+                  </button>
+                );
+              }
+              return (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[#2D4A3E] underline decoration-[#2D4A3E]/40 underline-offset-2 hover:text-[#223A30] hover:decoration-[#2D4A3E]"
+                >
+                  {linkChildren}
+                </a>
+              );
+            },
             table: ({ children: tableChildren }) => (
               <div className="my-3 overflow-x-auto rounded-lg border border-[#E2DBD0] bg-[#FFFDF9]">
                 <table className="w-full border-collapse text-left text-xs">{tableChildren}</table>

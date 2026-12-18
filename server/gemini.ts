@@ -1,6 +1,16 @@
+import crypto from 'crypto';
 import express, { type Response } from 'express';
 import { ThinkingLevel, Type } from '@google/genai';
 import mammoth from 'mammoth';
+import {
+  ACTIVE_NOTE_COLLECTIONS,
+  LIMITS,
+  type ActiveNoteCollection,
+  type LifePillar,
+  type ProposedWorkspaceAction,
+  type WorkspaceKnowledgeDigest,
+} from '../src/types/aranya.ts';
+import { searchWorkspaceDigest } from '../src/lib/workspaceDigest.ts';
 import { requireFirebaseAuth, type AuthenticatedRequest } from './security.ts';
 import { getGeminiClient } from './geminiClient.ts';
 import { extractPdfNoteContent } from './pdfExtract.ts';
@@ -10,6 +20,7 @@ import {
   generateGeminiImage,
   resolveGeneratedImagePath,
   streamInteractionWithVisuals,
+  type ExtraToolDefinition,
   type ImageGenerationMode,
 } from './geminiVisuals.ts';
 
@@ -18,9 +29,273 @@ const ARANYA_CHAT_SYSTEM_PROMPT = `You are Aranya's scholarly thinking companion
 Guidelines:
 - Write with clarity, warmth, intellectual rigor, and brevity. Avoid hype, filler praise, or noisy bullet bloat.
 - When workspace context (Sankalpas, tasks, upcoming deadlines, goals, courses) is provided, reference it concretely to help the user time-block, prioritize, break down coursework, or synthesize reflections.
+- When workspace tools are available, always call \`search_workspace_knowledge\` to look up the user's notes, life lessons, courses, projects, tasks, and journal logs before guessing or assuming what they wrote.
+- Whenever proposing concrete tasks, focus blocks, notes, or life lessons to save, call \`propose_workspace_actions\` so the user receives 1-click confirmation cards in the UI.
 - Never fabricate deadlines or personal records that are not in the provided context.
 - Format responses in clean Markdown.
 - ${EQUATION_AND_VISUAL_GUIDELINES}`;
+
+const VALID_PILLARS: readonly LifePillar[] = ['Vidya', 'Karma', 'Sharira', 'Sanga', 'Atman'];
+const VALID_HORIZONS = new Set<'today' | 'week' | 'backlog'>(['today', 'week', 'backlog']);
+const VALID_LESSON_SOURCES = new Set<'reflection' | 'book' | 'note' | 'experience'>([
+  'reflection',
+  'book',
+  'note',
+  'experience',
+]);
+
+function trimTo(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function normalizePillar(raw: unknown, fallback: LifePillar): LifePillar {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim().toLowerCase();
+  const matched = VALID_PILLARS.find((p) => p.toLowerCase() === cleaned);
+  return matched ?? fallback;
+}
+
+function normalizeDateKey(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+  return match ? match[1] : undefined;
+}
+
+function normalizeStartTime(raw: unknown): string {
+  if (typeof raw !== 'string') return '09:00';
+  const match = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!match) return '09:00';
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return '09:00';
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+function normalizeDurationMins(raw: unknown): number {
+  const numeric = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+  if (!Number.isFinite(numeric)) return 45;
+  return Math.max(5, Math.min(240, Math.round(numeric)));
+}
+
+const VALID_OPTIONAL_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function normalizeOptionalId(raw: unknown): string | undefined {
+  const cleaned = trimTo(raw, 128);
+  return VALID_OPTIONAL_ID_RE.test(cleaned) ? cleaned : undefined;
+}
+
+function normalizeCollection(raw: unknown): ActiveNoteCollection {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim() as ActiveNoteCollection;
+    if (ACTIVE_NOTE_COLLECTIONS.includes(trimmed)) {
+      return trimmed;
+    }
+  }
+  return 'Essays & Drafts';
+}
+
+/**
+ * Validates and normalizes 1-5 AI-proposed workspace actions across the four
+ * supported action kinds, clamping durations and stripping invalid entries.
+ */
+export function normalizeProposedWorkspaceActions(rawActions: unknown): ProposedWorkspaceAction[] {
+  if (!Array.isArray(rawActions)) return [];
+
+  const normalized: ProposedWorkspaceAction[] = [];
+
+  for (const item of rawActions) {
+    if (normalized.length >= 5) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+
+    const record = item as Record<string, unknown>;
+    const idx = normalized.length;
+    const id = `act_${idx}_${crypto.randomBytes(4).toString('hex')}`;
+
+    if (record.kind === 'create_task') {
+      const title = trimTo(record.title, LIMITS.TASK_TITLE_MAX);
+      if (!title) continue;
+      const horizon =
+        typeof record.horizon === 'string' && VALID_HORIZONS.has(record.horizon as 'today' | 'week' | 'backlog')
+          ? (record.horizon as 'today' | 'week' | 'backlog')
+          : 'today';
+      const notes = trimTo(record.notes, LIMITS.TASK_NOTES_MAX);
+      const dueDate = normalizeDateKey(record.dueDate);
+      const goalId = normalizeOptionalId(record.goalId);
+      const courseId = normalizeOptionalId(record.courseId);
+      const projectId = normalizeOptionalId(record.projectId);
+
+      normalized.push({
+        id,
+        kind: 'create_task',
+        title,
+        pillar: normalizePillar(record.pillar, 'Vidya'),
+        horizon,
+        ...(notes ? { notes } : {}),
+        ...(dueDate ? { dueDate } : {}),
+        ...(goalId ? { goalId } : {}),
+        ...(courseId ? { courseId } : {}),
+        ...(projectId ? { projectId } : {}),
+        applied: false,
+      });
+      continue;
+    }
+
+    if (record.kind === 'schedule_focus_block') {
+      const title = trimTo(record.title, LIMITS.BLOCK_TITLE_MAX);
+      if (!title) continue;
+      const dateKey = normalizeDateKey(record.dateKey) || new Date().toISOString().slice(0, 10);
+      const linkedTaskId = normalizeOptionalId(record.linkedTaskId);
+      const linkedGoalId = normalizeOptionalId(record.linkedGoalId);
+      const linkedCourseId = normalizeOptionalId(record.linkedCourseId);
+      const linkedProjectId = normalizeOptionalId(record.linkedProjectId);
+
+      normalized.push({
+        id,
+        kind: 'schedule_focus_block',
+        title,
+        dateKey,
+        startTime: normalizeStartTime(record.startTime),
+        durationMins: normalizeDurationMins(record.durationMins),
+        ...(linkedTaskId ? { linkedTaskId } : {}),
+        ...(linkedGoalId ? { linkedGoalId } : {}),
+        ...(linkedCourseId ? { linkedCourseId } : {}),
+        ...(linkedProjectId ? { linkedProjectId } : {}),
+        applied: false,
+      });
+      continue;
+    }
+
+    if (record.kind === 'save_life_lesson') {
+      const title = trimTo(record.title, LIMITS.LESSON_TITLE_MAX);
+      const insight = trimTo(record.insight, LIMITS.LESSON_INSIGHT_MAX);
+      if (!title || !insight) continue;
+      const context = trimTo(record.context, LIMITS.LESSON_CONTEXT_MAX);
+      const sourceKind =
+        typeof record.sourceKind === 'string' &&
+        VALID_LESSON_SOURCES.has(record.sourceKind as 'reflection' | 'book' | 'note' | 'experience')
+          ? (record.sourceKind as 'reflection' | 'book' | 'note' | 'experience')
+          : undefined;
+
+      normalized.push({
+        id,
+        kind: 'save_life_lesson',
+        title,
+        insight,
+        pillar: normalizePillar(record.pillar, 'Atman'),
+        ...(context ? { context } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+        applied: false,
+      });
+      continue;
+    }
+
+    if (record.kind === 'create_note') {
+      const title = trimTo(record.title, LIMITS.NOTE_TITLE_MAX);
+      const content = trimTo(record.content, LIMITS.NOTE_CONTENT_MAX);
+      if (!title || !content) continue;
+      const linkedCourseId = normalizeOptionalId(record.linkedCourseId);
+      const linkedModuleId = normalizeOptionalId(record.linkedModuleId);
+      const linkedGoalId = normalizeOptionalId(record.linkedGoalId);
+      const linkedProjectId = normalizeOptionalId(record.linkedProjectId);
+
+      normalized.push({
+        id,
+        kind: 'create_note',
+        title,
+        collection: normalizeCollection(record.collection),
+        content,
+        ...(linkedCourseId ? { linkedCourseId } : {}),
+        ...(linkedModuleId ? { linkedModuleId } : {}),
+        ...(linkedGoalId ? { linkedGoalId } : {}),
+        ...(linkedProjectId ? { linkedProjectId } : {}),
+        applied: false,
+      });
+    }
+  }
+
+  return normalized;
+}
+
+const WORKSPACE_EXTRA_TOOLS: ExtraToolDefinition[] = [
+  {
+    type: 'function',
+    name: 'search_workspace_knowledge',
+    description:
+      'Search the user\'s Aranya workspace knowledge digest across Notes, Life Lessons, Courses, Projects, Tasks, Goals, and recent Journal logs. Call this before guessing what the user wrote.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search query (keywords, course code, project title, or concept).',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'propose_workspace_actions',
+    description:
+      'Propose 1 to 5 concrete workspace actions (create_task, schedule_focus_block, save_life_lesson, create_note) rendered as 1-click confirmation cards in the UI.',
+    parameters: {
+      type: 'object',
+      properties: {
+        actions: {
+          type: 'array',
+          description: 'Array of 1 to 5 structured workspace action objects.',
+          items: {
+            type: 'object',
+            properties: {
+              kind: {
+                type: 'string',
+                enum: ['create_task', 'schedule_focus_block', 'save_life_lesson', 'create_note'],
+              },
+              title: { type: 'string' },
+              pillar: { type: 'string', enum: ['Vidya', 'Karma', 'Sharira', 'Sanga', 'Atman'] },
+              horizon: { type: 'string', enum: ['today', 'week', 'backlog'] },
+              dueDate: { type: 'string', description: 'Optional YYYY-MM-DD date' },
+              dateKey: { type: 'string', description: 'YYYY-MM-DD for focus block' },
+              startTime: { type: 'string', description: 'HH:MM 24-hour time e.g. 09:00' },
+              durationMins: { type: 'integer', description: '5 to 240 minutes' },
+              insight: { type: 'string', description: 'Core insight for save_life_lesson' },
+              context: { type: 'string', description: 'Optional context for save_life_lesson' },
+              collection: {
+                type: 'string',
+                enum: ['Course Notes', 'Ventures & Work', 'Essays & Drafts', 'Meetings'],
+                description: 'Note collection for create_note',
+              },
+              content: { type: 'string', description: 'Markdown content for create_note' },
+              courseId: { type: 'string' },
+              projectId: { type: 'string' },
+              linkedCourseId: { type: 'string' },
+              linkedProjectId: { type: 'string' },
+            },
+            required: ['kind', 'title'],
+          },
+        },
+      },
+      required: ['actions'],
+    },
+  },
+];
+
+function sanitizeWorkspaceDigest(raw: WorkspaceKnowledgeDigest): WorkspaceKnowledgeDigest {
+  return {
+    generatedAtIso: typeof raw.generatedAtIso === 'string' ? raw.generatedAtIso : new Date().toISOString(),
+    sankalpas: Array.isArray(raw.sankalpas) ? raw.sankalpas : [],
+    openTasks: Array.isArray(raw.openTasks) ? raw.openTasks : [],
+    focusBlocks: Array.isArray(raw.focusBlocks) ? raw.focusBlocks : [],
+    goals: Array.isArray(raw.goals) ? raw.goals : [],
+    courses: Array.isArray(raw.courses) ? raw.courses : [],
+    projects: Array.isArray(raw.projects) ? raw.projects : [],
+    lifeLessons: Array.isArray(raw.lifeLessons) ? raw.lifeLessons : [],
+    notes: Array.isArray(raw.notes) ? raw.notes : [],
+    recentLogs: Array.isArray(raw.recentLogs) ? raw.recentLogs : [],
+  };
+}
 
 function parseImageMode(raw: unknown): ImageGenerationMode {
   if (raw === 'always' || raw === 'off' || raw === 'auto') return raw;
@@ -89,10 +364,11 @@ export function createGeminiRouter() {
         return;
       }
 
-      const { history, message, workspaceContext, imageMode } = req.body as {
+      const { history, message, workspaceContext, workspaceDigest, imageMode } = req.body as {
         history?: { role: 'user' | 'assistant'; content: string }[];
         message?: string;
         workspaceContext?: string;
+        workspaceDigest?: WorkspaceKnowledgeDigest;
         imageMode?: ImageGenerationMode;
       };
 
@@ -115,10 +391,19 @@ export function createGeminiRouter() {
           ? `${ARANYA_CHAT_SYSTEM_PROMPT}\n\nCurrent Workspace Snapshot:\n${workspaceContext.slice(0, 8000)}`
           : ARANYA_CHAT_SYSTEM_PROMPT;
 
-        const formattedHistory = (history || []).slice(-16).map((m) => ({
-          role: m.role,
-          content: m.content.slice(0, 4000),
-        }));
+        const rawHistory: unknown[] = Array.isArray(history) ? history : [];
+        const formattedHistory = rawHistory
+          .slice(-16)
+          .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+          .map((m) => ({
+            role: (m.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+            content: typeof m.content === 'string' ? m.content.slice(0, 4000) : '',
+          }));
+
+        const hasDigest = Boolean(
+          workspaceDigest && typeof workspaceDigest === 'object' && !Array.isArray(workspaceDigest)
+        );
+        const safeDigest = hasDigest && workspaceDigest ? sanitizeWorkspaceDigest(workspaceDigest) : null;
 
         await streamInteractionWithVisuals({
           ai,
@@ -128,6 +413,52 @@ export function createGeminiRouter() {
           thinkingLevel: 'low',
           imageMode: parseImageMode(imageMode),
           isAborted: () => clientClosed,
+          ...(safeDigest
+            ? {
+                extraTools: WORKSPACE_EXTRA_TOOLS,
+                executeExtraTool: async (name, args) => {
+                  if (name === 'search_workspace_knowledge') {
+                    const query = typeof args.query === 'string' ? args.query : '';
+                    const matches = searchWorkspaceDigest(safeDigest, query, 8);
+                    return {
+                      ok: true,
+                      result: {
+                        query,
+                        matchCount: matches.length,
+                        matches,
+                      },
+                    };
+                  }
+
+                  if (name === 'propose_workspace_actions') {
+                    const proposedActions = normalizeProposedWorkspaceActions(args.actions);
+                    if (proposedActions.length === 0) {
+                      return {
+                        ok: false,
+                        result: {
+                          ok: false,
+                          presentedCount: 0,
+                          error: 'No valid actions supplied.',
+                        },
+                      };
+                    }
+                    if (!clientClosed) {
+                      res.write(`data: ${JSON.stringify({ proposedActions })}\n\n`);
+                    }
+                    return {
+                      ok: true,
+                      result: {
+                        ok: true,
+                        presentedCount: proposedActions.length,
+                        note: 'Confirmation cards displayed to user in UI.',
+                      },
+                    };
+                  }
+
+                  return { ok: false, result: { error: `Unknown tool: ${name}` } };
+                },
+              }
+            : {}),
           onStatus: (status) => {
             if (!clientClosed) {
               res.write(`data: ${JSON.stringify({ status })}\n\n`);
@@ -273,6 +604,7 @@ ${sourceBlock}`;
         return;
       }
 
+      const safeTitle = trimTo(notebookTitle, 120) || 'Notebook';
       const sourceBlock = activeSources
         .map(
           (s, idx) =>
@@ -284,9 +616,7 @@ ${sourceBlock}`;
         if (kind === 'visual-diagram') {
           const planResponse = await ai.models.generateContent({
             model: GEMINI_TEXT_MODEL,
-            contents: `Design a clear, grounded visual concept diagram or scientific illustration summarizing the core architecture, process, or mathematical relationships in these sources for "${
-              notebookTitle || 'Notebook'
-            }".\n\n${sourceBlock}`,
+            contents: `Design a clear, grounded visual concept diagram or scientific illustration summarizing the core architecture, process, or mathematical relationships in these sources for "${safeTitle}".\n\n${sourceBlock}`,
             config: {
               thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
               responseMimeType: 'application/json',
@@ -872,6 +1202,125 @@ ${content.slice(0, 48000)}`,
         res.json(JSON.parse((response.text ?? '{}').trim()));
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Study evaluation failed';
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
+  // --- Weekly Journal & Sandhya Synthesis ---
+  router.post(
+    '/api/gemini/journal/weekly-synthesis',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
+        return;
+      }
+
+      const { weekStartKey, reflections, completedTasks, focusMinutes, pillarBreakdown } = req.body as {
+        weekStartKey?: string;
+        reflections?: Array<{ dateKey: string; eveningReflection?: string; gratitude?: string }>;
+        completedTasks?: string[];
+        focusMinutes?: number;
+        pillarBreakdown?: Record<string, number>;
+      };
+
+      if (!weekStartKey || typeof weekStartKey !== 'string' || !weekStartKey.trim()) {
+        res.status(400).json({ error: 'weekStartKey is required.' });
+        return;
+      }
+
+      const safeReflections = Array.isArray(reflections)
+        ? reflections
+            .filter(
+              (r): r is { dateKey: string; eveningReflection?: string; gratitude?: string } =>
+                Boolean(r && typeof r === 'object' && !Array.isArray(r))
+            )
+            .slice(0, 14)
+        : [];
+      const safeCompletedTasks = Array.isArray(completedTasks)
+        ? completedTasks
+            .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+            .slice(0, 60)
+        : [];
+      const safeFocusMinutes =
+        typeof focusMinutes === 'number' && Number.isFinite(focusMinutes)
+          ? Math.min(200000, Math.max(0, Math.round(focusMinutes)))
+          : 0;
+
+      const reflectionLines =
+        safeReflections.length > 0
+          ? safeReflections
+              .map((r) => {
+                const dateLabel = typeof r.dateKey === 'string' ? r.dateKey.trim().slice(0, 20) : '';
+                const parts = [`### ${dateLabel || 'Entry'}`];
+                if (typeof r.eveningReflection === 'string' && r.eveningReflection.trim()) {
+                  parts.push(`Reflection: ${r.eveningReflection.trim().slice(0, 1200)}`);
+                }
+                if (typeof r.gratitude === 'string' && r.gratitude.trim()) {
+                  parts.push(`Gratitude: ${r.gratitude.trim().slice(0, 500)}`);
+                }
+                return parts.join('\n');
+              })
+              .join('\n\n')
+          : 'No evening reflections logged this week.';
+
+      const pillarLines =
+        pillarBreakdown && typeof pillarBreakdown === 'object' && !Array.isArray(pillarBreakdown)
+          ? Object.entries(pillarBreakdown)
+              .slice(0, 10)
+              .map(([pillar, mins]) => {
+                const numeric = Number(mins);
+                const safeMins = Number.isFinite(numeric)
+                  ? Math.min(200000, Math.max(0, Math.round(numeric)))
+                  : 0;
+                return `- ${String(pillar).slice(0, 40)}: ${safeMins} mins`;
+              })
+              .join('\n')
+          : 'Not provided.';
+
+      const tasksBlock =
+        safeCompletedTasks.length > 0
+          ? safeCompletedTasks.map((t) => `- ${t.slice(0, 200)}`).join('\n')
+          : 'No completed tasks recorded.';
+
+      try {
+        const response = await ai.models.generateContent({
+          model: GEMINI_TEXT_MODEL,
+          contents: `Synthesize a calm, grounded Weekly Review for the week starting ${weekStartKey.trim().slice(0, 20)} inside Aranya.
+Ground every observation strictly in the logged data below — do not invent events or tasks.
+
+Return clean Markdown with exactly these three sections:
+## Rhythm & Momentum
+(Summarize deep focus cadence, completed work, and pillar balance.)
+
+## Friction Patterns
+(Notice recurring blockers, energy dips, or gaps surfaced in reflections — or note honestly if data is sparse.)
+
+## Suggested Focus for Next Week
+(Offer 2-3 concrete, realistic adjustments anchored in Sankalpa and Neti Neti.)
+
+WEEK DATA:
+- Week Starting: ${weekStartKey.trim().slice(0, 20)}
+- Total Deep Focus Minutes: ${safeFocusMinutes} (${(safeFocusMinutes / 60).toFixed(1)} hrs)
+- Pillar Breakdown:
+${pillarLines}
+
+COMPLETED TASKS (${safeCompletedTasks.length}):
+${tasksBlock}
+
+DAILY REFLECTIONS (${safeReflections.length}):
+${reflectionLines}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+
+        const synthesis = (response.text || '').trim().slice(0, LIMITS.WEEKLY_AI_SYNTHESIS_MAX);
+        res.json({ synthesis });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Weekly synthesis failed';
         res.status(502).json({ error: msg });
       }
     }

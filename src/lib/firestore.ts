@@ -14,6 +14,8 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { planDailyTaskRollover } from './taskRollover';
+import { getCanonicalStudyDeckId, mergeAndDedupeSrsCards } from './studyDeckSync';
+import { planOperatingPrinciplesMigration } from './principlesMigration';
 import {
   LIMITS,
   type AiChatThread,
@@ -34,8 +36,14 @@ import {
   type NotebookArtifact,
   type NotebookItem,
   type NotebookSource,
+  type ProjectDeliverable,
+  type ProjectItem,
+  type SrsCardItem,
+  type StudyAttemptSummary,
+  type StudyDeckItem,
   type TaskItem,
   type UserProfile,
+  type WeeklyReviewItem,
   type ChatMessage,
 } from '../types/aranya';
 
@@ -95,12 +103,55 @@ export const UPANISHADIC_REFLECTIONS = [
   },
 ];
 
-function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
-  const clean: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) clean[k] = v;
+const VALID_FIRESTORE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Recursively strips `undefined` values from plain objects and arrays while
+ * preserving Firestore sentinel values such as `serverTimestamp()`.
+ */
+function stripUndefinedValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripUndefinedValue).filter((item) => item !== undefined);
   }
-  return clean;
+  if (isPlainObject(value)) {
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        const cleaned = stripUndefinedValue(v);
+        if (cleaned !== undefined) clean[k] = cleaned;
+      }
+    }
+    return clean;
+  }
+  return value;
+}
+
+function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  return stripUndefinedValue(obj) as Record<string, unknown>;
+}
+
+function sanitizeOptionalIdOnCreate(id?: string): string | undefined {
+  if (typeof id !== 'string') return undefined;
+  const trimmed = id.trim();
+  return VALID_FIRESTORE_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeOptionalIdOnUpdate(id?: string): string | undefined {
+  if (id === undefined) return undefined;
+  const trimmed = id.trim();
+  if (trimmed === '') return '';
+  return VALID_FIRESTORE_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeDeckDocId(deckId: string): string {
+  const safe = deckId.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  return VALID_FIRESTORE_ID_RE.test(safe) ? safe : makeSafeId('deck');
 }
 
 // --- Profile Initialization & Subscriptions ---
@@ -253,6 +304,12 @@ export const subscribeDailyLogs = (uid: string, cb: (items: DailyLog[]) => void)
   subscribeOwnerCollection<DailyLog>(uid, 'dailyLogs', cb);
 export const subscribeImportedEvents = (uid: string, cb: (items: ImportedEvent[]) => void) =>
   subscribeOwnerCollection<ImportedEvent>(uid, 'importedEvents', cb);
+export const subscribeStudyDecks = (uid: string, cb: (items: StudyDeckItem[]) => void) =>
+  subscribeOwnerCollection<StudyDeckItem>(uid, 'studyDecks', cb);
+export const subscribeProjects = (uid: string, cb: (items: ProjectItem[]) => void) =>
+  subscribeOwnerCollection<ProjectItem>(uid, 'projects', cb);
+export const subscribeWeeklyReviews = (uid: string, cb: (items: WeeklyReviewItem[]) => void) =>
+  subscribeOwnerCollection<WeeklyReviewItem>(uid, 'weeklyReviews', cb);
 
 // --- Tasks CRUD ---
 export async function createTask(
@@ -266,6 +323,7 @@ export async function createTask(
     scheduledDay?: string;
     goalId?: string;
     courseId?: string;
+    projectId?: string;
     externalRef?: ExternalRef;
   }
 ): Promise<string> {
@@ -281,8 +339,9 @@ export async function createTask(
       pillar: input.pillar || 'Vidya',
       dueDate: input.dueDate?.slice(0, 40),
       scheduledDay: input.scheduledDay?.slice(0, 20),
-      goalId: input.goalId || undefined,
-      courseId: input.courseId || undefined,
+      goalId: sanitizeOptionalIdOnCreate(input.goalId),
+      courseId: sanitizeOptionalIdOnCreate(input.courseId),
+      projectId: sanitizeOptionalIdOnCreate(input.projectId),
       focusMinutesLogged: 0,
       externalRef: input.externalRef
         ? stripUndefined({
@@ -332,8 +391,8 @@ export async function updateTaskSchedule(
       doc(db, 'users', uid, 'tasks', taskId),
       stripUndefined({
         horizon,
-        scheduledDay: scheduledDay ?? '',
-        dueDate: dueDate !== undefined ? dueDate : undefined,
+        scheduledDay: (scheduledDay ?? '').slice(0, 20),
+        dueDate: dueDate !== undefined ? dueDate.slice(0, 40) : undefined,
         updatedAt: serverTimestamp(),
       })
     );
@@ -357,21 +416,28 @@ export async function updateTaskDetails(
       | 'scheduledDay'
       | 'goalId'
       | 'courseId'
+      | 'projectId'
     >
   >
 ): Promise<void> {
   const path = `users/${uid}/tasks/${taskId}`;
   try {
     const cleanPatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
-    if (patch.title !== undefined) cleanPatch.title = patch.title.trim().slice(0, LIMITS.TASK_TITLE_MAX);
+    if (patch.title !== undefined) {
+      cleanPatch.title = (patch.title.trim() || 'Untitled Task').slice(0, LIMITS.TASK_TITLE_MAX);
+    }
     if (patch.notes !== undefined) cleanPatch.notes = patch.notes.slice(0, LIMITS.TASK_NOTES_MAX);
     if (patch.status !== undefined) cleanPatch.status = patch.status;
     if (patch.horizon !== undefined) cleanPatch.horizon = patch.horizon;
     if (patch.pillar !== undefined) cleanPatch.pillar = patch.pillar;
-    if (patch.dueDate !== undefined) cleanPatch.dueDate = patch.dueDate;
-    if (patch.scheduledDay !== undefined) cleanPatch.scheduledDay = patch.scheduledDay;
-    if (patch.goalId !== undefined) cleanPatch.goalId = patch.goalId;
-    if (patch.courseId !== undefined) cleanPatch.courseId = patch.courseId;
+    if (patch.dueDate !== undefined) cleanPatch.dueDate = patch.dueDate.slice(0, 40);
+    if (patch.scheduledDay !== undefined) cleanPatch.scheduledDay = patch.scheduledDay.slice(0, 20);
+    const goalId = sanitizeOptionalIdOnUpdate(patch.goalId);
+    if (goalId !== undefined) cleanPatch.goalId = goalId;
+    const courseId = sanitizeOptionalIdOnUpdate(patch.courseId);
+    if (courseId !== undefined) cleanPatch.courseId = courseId;
+    const projectId = sanitizeOptionalIdOnUpdate(patch.projectId);
+    if (projectId !== undefined) cleanPatch.projectId = projectId;
     await updateDoc(doc(db, 'users', uid, 'tasks', taskId), cleanPatch);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
@@ -500,6 +566,7 @@ export async function createFocusBlock(
     linkedTaskId?: string;
     linkedGoalId?: string;
     linkedCourseId?: string;
+    linkedProjectId?: string;
   }
 ): Promise<string> {
   const id = makeSafeId('block');
@@ -514,9 +581,10 @@ export async function createFocusBlock(
         startTime: input.startTime.slice(0, 16),
         durationMins: Math.min(240, Math.max(5, Math.round(input.durationMins))),
         status: 'scheduled',
-        linkedTaskId: input.linkedTaskId || undefined,
-        linkedGoalId: input.linkedGoalId || undefined,
-        linkedCourseId: input.linkedCourseId || undefined,
+        linkedTaskId: sanitizeOptionalIdOnCreate(input.linkedTaskId),
+        linkedGoalId: sanitizeOptionalIdOnCreate(input.linkedGoalId),
+        linkedCourseId: sanitizeOptionalIdOnCreate(input.linkedCourseId),
+        linkedProjectId: sanitizeOptionalIdOnCreate(input.linkedProjectId),
         resetBreakCompleted: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -649,6 +717,18 @@ export async function deleteGoal(uid: string, goalId: string): Promise<void> {
   }
 }
 
+function sanitizeCourseModules(modules: CourseModule[] = []) {
+  return modules.slice(0, LIMITS.MAX_MODULES).map((m) =>
+    stripUndefined({
+      id: m.id,
+      title: m.title.trim().slice(0, 180),
+      completed: Boolean(m.completed),
+      dueDate: m.dueDate || undefined,
+      linkedNoteIds: m.linkedNoteIds ? m.linkedNoteIds.slice(0, 40) : undefined,
+    })
+  );
+}
+
 // --- Courses & Skills CRUD ---
 export async function createCourse(
   uid: string,
@@ -676,7 +756,7 @@ export async function createCourse(
         canvasCourseId: input.canvasCourseId?.slice(0, 128),
         pillar: input.pillar || 'Vidya',
         studyMinutesLogged: 0,
-        modules: (input.modules || []).slice(0, LIMITS.MAX_MODULES),
+        modules: sanitizeCourseModules(input.modules),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       })
@@ -695,7 +775,7 @@ export async function updateCourseModules(
   const path = `users/${uid}/courses/${courseId}`;
   try {
     await updateDoc(doc(db, 'users', uid, 'courses', courseId), {
-      modules: modules.slice(0, LIMITS.MAX_MODULES),
+      modules: sanitizeCourseModules(modules),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -736,6 +816,7 @@ export async function createLifeLesson(
     insight: string;
     context?: string;
     pillar: LifePillar;
+    sourceKind?: LifeLesson['sourceKind'];
     revisitIntervalDays?: number;
     pinned?: boolean;
   }
@@ -752,6 +833,7 @@ export async function createLifeLesson(
         insight: input.insight.trim().slice(0, LIMITS.LESSON_INSIGHT_MAX),
         context: input.context?.trim().slice(0, LIMITS.LESSON_CONTEXT_MAX),
         pillar: input.pillar,
+        sourceKind: input.sourceKind || undefined,
         pinned: Boolean(input.pinned),
         revisitIntervalDays: interval,
         nextRevisitAt: addDaysDateKey(interval),
@@ -762,6 +844,51 @@ export async function createLifeLesson(
     return id;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateLifeLesson(
+  uid: string,
+  lessonId: string,
+  patch: Partial<
+    Pick<
+      LifeLesson,
+      | 'title'
+      | 'insight'
+      | 'context'
+      | 'pillar'
+      | 'sourceKind'
+      | 'pinned'
+      | 'revisitIntervalDays'
+    >
+  >
+): Promise<void> {
+  const path = `users/${uid}/lifeLessons/${lessonId}`;
+  try {
+    const cleanPatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (patch.title !== undefined) {
+      cleanPatch.title = (patch.title.trim() || 'Untitled Principle').slice(0, LIMITS.LESSON_TITLE_MAX);
+    }
+    if (patch.insight !== undefined) {
+      const trimmedInsight = patch.insight.trim().slice(0, LIMITS.LESSON_INSIGHT_MAX);
+      if (trimmedInsight) {
+        cleanPatch.insight = trimmedInsight;
+      }
+    }
+    if (patch.context !== undefined) {
+      cleanPatch.context = patch.context.trim().slice(0, LIMITS.LESSON_CONTEXT_MAX);
+    }
+    if (patch.pillar !== undefined) cleanPatch.pillar = patch.pillar;
+    if (patch.sourceKind !== undefined) cleanPatch.sourceKind = patch.sourceKind;
+    if (patch.pinned !== undefined) cleanPatch.pinned = Boolean(patch.pinned);
+    if (patch.revisitIntervalDays !== undefined) {
+      const interval = Math.min(365, Math.max(1, Math.round(patch.revisitIntervalDays)));
+      cleanPatch.revisitIntervalDays = interval;
+      cleanPatch.nextRevisitAt = addDaysDateKey(interval);
+    }
+    await updateDoc(doc(db, 'users', uid, 'lifeLessons', lessonId), cleanPatch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
@@ -813,20 +940,24 @@ export interface CreateNoteInput {
   content?: string;
   collection?: NoteCollection;
   linkedCourseId?: string;
+  linkedModuleId?: string;
   linkedGoalId?: string;
   linkedLessonId?: string;
+  linkedProjectId?: string;
   driveAttachments?: DriveAttachment[];
 }
 
-function buildNotePayload(uid: string, input: CreateNoteInput) {
+export function buildNotePayload(uid: string, input: CreateNoteInput) {
   return stripUndefined({
     ownerId: uid,
     title: (input.title.trim() || 'Untitled Note').slice(0, LIMITS.NOTE_TITLE_MAX),
     content: (input.content || '').slice(0, LIMITS.NOTE_CONTENT_MAX),
     collection: input.collection || 'Course Notes',
-    linkedCourseId: input.linkedCourseId || undefined,
-    linkedGoalId: input.linkedGoalId || undefined,
-    linkedLessonId: input.linkedLessonId || undefined,
+    linkedCourseId: sanitizeOptionalIdOnCreate(input.linkedCourseId),
+    linkedModuleId: sanitizeOptionalIdOnCreate(input.linkedModuleId),
+    linkedGoalId: sanitizeOptionalIdOnCreate(input.linkedGoalId),
+    linkedLessonId: sanitizeOptionalIdOnCreate(input.linkedLessonId),
+    linkedProjectId: sanitizeOptionalIdOnCreate(input.linkedProjectId),
     driveAttachments: (input.driveAttachments || []).slice(0, LIMITS.MAX_DRIVE_ATTACHMENTS),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -876,8 +1007,10 @@ export async function updateNote(
       | 'content'
       | 'collection'
       | 'linkedCourseId'
+      | 'linkedModuleId'
       | 'linkedGoalId'
       | 'linkedLessonId'
+      | 'linkedProjectId'
       | 'driveAttachments'
     >
   >
@@ -888,9 +1021,11 @@ export async function updateNote(
       title: patch.title !== undefined ? (patch.title.trim() || 'Untitled Note').slice(0, LIMITS.NOTE_TITLE_MAX) : undefined,
       content: patch.content !== undefined ? patch.content.slice(0, LIMITS.NOTE_CONTENT_MAX) : undefined,
       collection: patch.collection,
-      linkedCourseId: patch.linkedCourseId,
-      linkedGoalId: patch.linkedGoalId,
-      linkedLessonId: patch.linkedLessonId,
+      linkedCourseId: sanitizeOptionalIdOnUpdate(patch.linkedCourseId),
+      linkedModuleId: sanitizeOptionalIdOnUpdate(patch.linkedModuleId),
+      linkedGoalId: sanitizeOptionalIdOnUpdate(patch.linkedGoalId),
+      linkedLessonId: sanitizeOptionalIdOnUpdate(patch.linkedLessonId),
+      linkedProjectId: sanitizeOptionalIdOnUpdate(patch.linkedProjectId),
       driveAttachments: patch.driveAttachments?.slice(0, LIMITS.MAX_DRIVE_ATTACHMENTS),
       updatedAt: serverTimestamp(),
     });
@@ -927,10 +1062,10 @@ export async function createNotebook(
       doc(db, 'users', uid, 'notebooks', id),
       stripUndefined({
         ownerId: uid,
-        title: input.title.trim().slice(0, LIMITS.NOTEBOOK_TITLE_MAX),
+        title: (input.title.trim() || 'Untitled Notebook').slice(0, LIMITS.NOTEBOOK_TITLE_MAX),
         description: input.description?.trim().slice(0, LIMITS.NOTEBOOK_DESC_MAX),
         pillar: input.pillar || 'Vidya',
-        linkedCourseId: input.linkedCourseId || undefined,
+        linkedCourseId: sanitizeOptionalIdOnCreate(input.linkedCourseId),
         sources: (input.sources || []).slice(0, LIMITS.MAX_NOTEBOOK_SOURCES),
         messages: [],
         artifacts: [],
@@ -951,10 +1086,13 @@ export async function updateNotebookSources(
 ): Promise<void> {
   const path = `users/${uid}/notebooks/${notebookId}`;
   try {
-    await updateDoc(doc(db, 'users', uid, 'notebooks', notebookId), {
-      sources: sources.slice(0, LIMITS.MAX_NOTEBOOK_SOURCES),
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      doc(db, 'users', uid, 'notebooks', notebookId),
+      stripUndefined({
+        sources: sources.slice(0, LIMITS.MAX_NOTEBOOK_SOURCES),
+        updatedAt: serverTimestamp(),
+      })
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -967,10 +1105,13 @@ export async function updateNotebookMessages(
 ): Promise<void> {
   const path = `users/${uid}/notebooks/${notebookId}`;
   try {
-    await updateDoc(doc(db, 'users', uid, 'notebooks', notebookId), {
-      messages: messages.slice(-LIMITS.MAX_NOTEBOOK_MESSAGES),
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(
+      doc(db, 'users', uid, 'notebooks', notebookId),
+      stripUndefined({
+        messages: messages.slice(-LIMITS.MAX_NOTEBOOK_MESSAGES),
+        updatedAt: serverTimestamp(),
+      })
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -983,8 +1124,27 @@ export async function updateNotebookArtifacts(
 ): Promise<void> {
   const path = `users/${uid}/notebooks/${notebookId}`;
   try {
+    await updateDoc(
+      doc(db, 'users', uid, 'notebooks', notebookId),
+      stripUndefined({
+        artifacts: artifacts.slice(-LIMITS.MAX_NOTEBOOK_ARTIFACTS),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function renameNotebook(
+  uid: string,
+  notebookId: string,
+  title: string
+): Promise<void> {
+  const path = `users/${uid}/notebooks/${notebookId}`;
+  try {
     await updateDoc(doc(db, 'users', uid, 'notebooks', notebookId), {
-      artifacts: artifacts.slice(-LIMITS.MAX_NOTEBOOK_ARTIFACTS),
+      title: (title.trim() || 'Untitled Notebook').slice(0, LIMITS.NOTEBOOK_TITLE_MAX),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1054,6 +1214,22 @@ export async function updateAiChatContextFlag(
   try {
     await updateDoc(doc(db, 'users', uid, 'aiChats', chatId), {
       includeWorkspaceContext,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function renameAiChat(
+  uid: string,
+  chatId: string,
+  title: string
+): Promise<void> {
+  const path = `users/${uid}/aiChats/${chatId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'aiChats', chatId), {
+      title: (title.trim() || 'New Aranya Thread').slice(0, LIMITS.CHAT_TITLE_MAX),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1189,5 +1365,517 @@ export async function deleteImportedEvent(uid: string, eventId: string): Promise
     await deleteDoc(doc(db, 'users', uid, 'importedEvents', eventId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function updateDailyLogReflection(
+  uid: string,
+  dateKey: string,
+  currentLog: DailyLog | undefined,
+  eveningReflection: string,
+  gratitude = '',
+  sandhyaCompleted = true
+): Promise<void> {
+  const path = `users/${uid}/dailyLogs/${dateKey}`;
+  const ref = doc(db, 'users', uid, 'dailyLogs', dateKey);
+  const cleanReflection = eveningReflection.trim().slice(0, LIMITS.REFLECTION_MAX);
+  const cleanGratitude = gratitude.trim().slice(0, LIMITS.GRATITUDE_MAX);
+  try {
+    if (!currentLog) {
+      await setDoc(ref, {
+        ownerId: uid,
+        dateKey,
+        completedHabitIds: [],
+        eveningReflection: cleanReflection,
+        gratitude: cleanGratitude,
+        sandhyaCompleted: Boolean(sandhyaCompleted),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        eveningReflection: cleanReflection,
+        gratitude: cleanGratitude,
+        sandhyaCompleted: Boolean(sandhyaCompleted),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+// --- Study Decks (Cloud SM-2 SRS & Session Attempts) ---
+function sanitizeSrsCard(card: SrsCardItem) {
+  return stripUndefined({
+    id: String(card.id).slice(0, 64),
+    front: (card.front || '').trim().slice(0, 1000),
+    back: (card.back || '').trim().slice(0, 2000),
+    topic: (card.topic || 'Concept').trim().slice(0, 160),
+    sourceRef: card.sourceRef ? card.sourceRef.slice(0, 200) : undefined,
+    noteId: card.noteId || undefined,
+    moduleId: card.moduleId || undefined,
+    repetitions: Math.max(0, Math.round(card.repetitions || 0)),
+    intervalDays: Math.max(0, Math.round(card.intervalDays || 0)),
+    easeFactor: Number(Math.min(5, Math.max(1.3, card.easeFactor || 2.5)).toFixed(2)),
+    nextDueMs: Math.max(0, Math.round(card.nextDueMs || 0)),
+    lapses: Math.max(0, Math.round(card.lapses || 0)),
+  });
+}
+
+function sanitizeStudyAttempt(attempt: StudyAttemptSummary) {
+  return {
+    id: String(attempt.id).slice(0, 64),
+    method: attempt.method,
+    scorePct: Math.min(100, Math.max(0, Math.round(attempt.scorePct || 0))),
+    durationMins: Math.min(600, Math.max(0, Math.round(attempt.durationMins || 0))),
+    completedAtIso: String(attempt.completedAtIso).slice(0, 48),
+  };
+}
+
+export async function upsertStudyDeck(
+  uid: string,
+  input: {
+    deckId?: string;
+    title: string;
+    courseId?: string;
+    moduleId?: string;
+    primaryNoteId?: string;
+    cards: SrsCardItem[];
+    recentAttempts?: StudyAttemptSummary[];
+  }
+): Promise<string> {
+  const deckId = sanitizeDeckDocId(
+    input.deckId || getCanonicalStudyDeckId({ courseId: input.courseId, noteId: input.primaryNoteId })
+  );
+  const path = `users/${uid}/studyDecks/${deckId}`;
+  const ref = doc(db, 'users', uid, 'studyDecks', deckId);
+  const cleanTitle = (input.title.trim() || 'Study Deck').slice(0, 180);
+  const cleanCards = input.cards.slice(0, LIMITS.MAX_STUDY_CARDS).map(sanitizeSrsCard);
+  const cleanAttempts = input.recentAttempts
+    ? input.recentAttempts.slice(-LIMITS.MAX_STUDY_ATTEMPTS).map(sanitizeStudyAttempt)
+    : undefined;
+  const cleanCourseId = sanitizeOptionalIdOnCreate(input.courseId);
+  const cleanModuleId = sanitizeOptionalIdOnCreate(input.moduleId);
+  const cleanPrimaryNoteId = sanitizeOptionalIdOnCreate(input.primaryNoteId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(
+        ref,
+        stripUndefined({
+          ownerId: uid,
+          title: cleanTitle,
+          courseId: cleanCourseId,
+          moduleId: cleanModuleId,
+          primaryNoteId: cleanPrimaryNoteId,
+          cards: cleanCards,
+          recentAttempts: cleanAttempts ?? [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    } else {
+      await updateDoc(
+        ref,
+        stripUndefined({
+          title: cleanTitle,
+          courseId: cleanCourseId,
+          moduleId: cleanModuleId,
+          primaryNoteId: cleanPrimaryNoteId,
+          cards: cleanCards,
+          recentAttempts: cleanAttempts,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+    return deckId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function appendCardsToStudyDeck(
+  uid: string,
+  input: {
+    deckId?: string;
+    title: string;
+    courseId?: string;
+    moduleId?: string;
+    primaryNoteId?: string;
+    incomingCards: Array<Pick<SrsCardItem, 'front' | 'back' | 'topic'> & Partial<SrsCardItem>>;
+  }
+): Promise<{ deckId: string; addedCount: number; totalCount: number }> {
+  const deckId = sanitizeDeckDocId(
+    input.deckId || getCanonicalStudyDeckId({ courseId: input.courseId, noteId: input.primaryNoteId })
+  );
+  const path = `users/${uid}/studyDecks/${deckId}`;
+  const ref = doc(db, 'users', uid, 'studyDecks', deckId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const merged = mergeAndDedupeSrsCards([], input.incomingCards);
+      await setDoc(
+        ref,
+        stripUndefined({
+          ownerId: uid,
+          title: (input.title.trim() || 'Study Deck').slice(0, 180),
+          courseId: sanitizeOptionalIdOnCreate(input.courseId),
+          moduleId: sanitizeOptionalIdOnCreate(input.moduleId),
+          primaryNoteId: sanitizeOptionalIdOnCreate(input.primaryNoteId),
+          cards: merged.map(sanitizeSrsCard),
+          recentAttempts: [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      return { deckId, addedCount: merged.length, totalCount: merged.length };
+    }
+
+    const existingData = snap.data() as Partial<StudyDeckItem>;
+    const existingCards = Array.isArray(existingData.cards) ? existingData.cards : [];
+    const merged = mergeAndDedupeSrsCards(existingCards, input.incomingCards);
+    await updateDoc(ref, {
+      cards: merged.map(sanitizeSrsCard),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      deckId,
+      addedCount: Math.max(0, merged.length - existingCards.length),
+      totalCount: merged.length,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function recordStudyAttempt(
+  uid: string,
+  input: {
+    deckId?: string;
+    title?: string;
+    courseId?: string;
+    moduleId?: string;
+    primaryNoteId?: string;
+    attempt: StudyAttemptSummary;
+    updatedCards?: SrsCardItem[];
+  }
+): Promise<string> {
+  const deckId = sanitizeDeckDocId(
+    input.deckId || getCanonicalStudyDeckId({ courseId: input.courseId, noteId: input.primaryNoteId })
+  );
+  const path = `users/${uid}/studyDecks/${deckId}`;
+  const ref = doc(db, 'users', uid, 'studyDecks', deckId);
+  const cleanAttempt = sanitizeStudyAttempt(input.attempt);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const cleanCards = (input.updatedCards || []).slice(0, LIMITS.MAX_STUDY_CARDS).map(sanitizeSrsCard);
+      await setDoc(
+        ref,
+        stripUndefined({
+          ownerId: uid,
+          title: (input.title?.trim() || 'Study Deck').slice(0, 180),
+          courseId: sanitizeOptionalIdOnCreate(input.courseId),
+          moduleId: sanitizeOptionalIdOnCreate(input.moduleId),
+          primaryNoteId: sanitizeOptionalIdOnCreate(input.primaryNoteId),
+          cards: cleanCards,
+          recentAttempts: [cleanAttempt],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    } else {
+      const existingData = snap.data() as Partial<StudyDeckItem>;
+      const existingAttempts = Array.isArray(existingData.recentAttempts)
+        ? existingData.recentAttempts
+        : [];
+      const nextAttempts = [...existingAttempts, cleanAttempt]
+        .slice(-LIMITS.MAX_STUDY_ATTEMPTS)
+        .map(sanitizeStudyAttempt);
+      await updateDoc(
+        ref,
+        stripUndefined({
+          recentAttempts: nextAttempts,
+          cards: input.updatedCards
+            ? input.updatedCards.slice(0, LIMITS.MAX_STUDY_CARDS).map(sanitizeSrsCard)
+            : undefined,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+    return deckId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteStudyDeck(uid: string, deckId: string): Promise<void> {
+  const path = `users/${uid}/studyDecks/${deckId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'studyDecks', deckId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// --- Projects & Ventures (Karma) CRUD ---
+function sanitizeDeliverables(deliverables: ProjectDeliverable[] = []) {
+  return deliverables.slice(0, LIMITS.MAX_PROJECT_DELIVERABLES).map((d) =>
+    stripUndefined({
+      id: String(d.id).slice(0, 64),
+      title: (d.title || '').trim().slice(0, 200),
+      completed: Boolean(d.completed),
+      dueDate: d.dueDate ? d.dueDate.slice(0, 40) : undefined,
+    })
+  );
+}
+
+export async function createProject(
+  uid: string,
+  input: {
+    title: string;
+    summary?: string;
+    status?: ProjectItem['status'];
+    pillar?: LifePillar;
+    linkedGoalId?: string;
+    targetDate?: string;
+    deliverables?: ProjectDeliverable[];
+  }
+): Promise<string> {
+  const id = makeSafeId('proj');
+  const path = `users/${uid}/projects/${id}`;
+  try {
+    await setDoc(
+      doc(db, 'users', uid, 'projects', id),
+      stripUndefined({
+        ownerId: uid,
+        title: (input.title.trim() || 'Untitled Project').slice(0, LIMITS.PROJECT_TITLE_MAX),
+        summary: input.summary?.trim().slice(0, LIMITS.PROJECT_SUMMARY_MAX),
+        status: input.status || 'active',
+        pillar: input.pillar || 'Karma',
+        linkedGoalId: sanitizeOptionalIdOnCreate(input.linkedGoalId),
+        targetDate: input.targetDate?.slice(0, 32),
+        focusMinutesLogged: 0,
+        deliverables: sanitizeDeliverables(input.deliverables),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateProject(
+  uid: string,
+  projectId: string,
+  patch: Partial<
+    Pick<
+      ProjectItem,
+      'title' | 'summary' | 'status' | 'pillar' | 'linkedGoalId' | 'targetDate' | 'deliverables'
+    >
+  >
+): Promise<void> {
+  const path = `users/${uid}/projects/${projectId}`;
+  try {
+    const cleanPatch = stripUndefined({
+      title:
+        patch.title !== undefined
+          ? (patch.title.trim() || 'Untitled Project').slice(0, LIMITS.PROJECT_TITLE_MAX)
+          : undefined,
+      summary:
+        patch.summary !== undefined
+          ? patch.summary.trim().slice(0, LIMITS.PROJECT_SUMMARY_MAX)
+          : undefined,
+      status: patch.status,
+      pillar: patch.pillar,
+      linkedGoalId: sanitizeOptionalIdOnUpdate(patch.linkedGoalId),
+      targetDate: patch.targetDate !== undefined ? patch.targetDate.slice(0, 32) : undefined,
+      deliverables:
+        patch.deliverables !== undefined ? sanitizeDeliverables(patch.deliverables) : undefined,
+      updatedAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'users', uid, 'projects', projectId), cleanPatch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function addProjectFocusMinutes(
+  uid: string,
+  projectId: string,
+  nextMinutes: number
+): Promise<void> {
+  const path = `users/${uid}/projects/${projectId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'projects', projectId), {
+      focusMinutesLogged: Math.min(200000, Math.max(0, Math.round(nextMinutes))),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteProject(uid: string, projectId: string): Promise<void> {
+  const path = `users/${uid}/projects/${projectId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'projects', projectId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// --- Weekly Reviews (Smriti) ---
+export async function saveWeeklyReview(
+  uid: string,
+  input: {
+    id?: string;
+    weekStartKey: string;
+    wins: string;
+    frictions: string;
+    nextPriorities: string[];
+    aiSynthesis?: string;
+  }
+): Promise<string> {
+  const reviewId = (input.id || input.weekStartKey).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const path = `users/${uid}/weeklyReviews/${reviewId}`;
+  const ref = doc(db, 'users', uid, 'weeklyReviews', reviewId);
+  const cleanWins = input.wins.trim().slice(0, LIMITS.WEEKLY_REVIEW_TEXT_MAX);
+  const cleanFrictions = input.frictions.trim().slice(0, LIMITS.WEEKLY_REVIEW_TEXT_MAX);
+  const cleanPriorities = (input.nextPriorities || [])
+    .map((p) => p.trim().slice(0, 240))
+    .filter(Boolean)
+    .slice(0, 5);
+  const cleanSynthesis =
+    input.aiSynthesis !== undefined
+      ? input.aiSynthesis.trim().slice(0, LIMITS.WEEKLY_AI_SYNTHESIS_MAX)
+      : undefined;
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(
+        ref,
+        stripUndefined({
+          ownerId: uid,
+          weekStartKey: input.weekStartKey.trim().slice(0, 10),
+          wins: cleanWins,
+          frictions: cleanFrictions,
+          nextPriorities: cleanPriorities,
+          aiSynthesis: cleanSynthesis,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    } else {
+      await updateDoc(
+        ref,
+        stripUndefined({
+          wins: cleanWins,
+          frictions: cleanFrictions,
+          nextPriorities: cleanPriorities,
+          aiSynthesis: cleanSynthesis,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+    return reviewId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+// --- Operating Principles -> Viveka Life Lessons Migration ---
+export interface PrinciplesMigrationResult {
+  migratedCount: number;
+  deletedCount: number;
+  refiledCount: number;
+}
+
+export async function migrateOperatingPrinciplesToLessons(
+  uid: string,
+  notes: NoteItem[]
+): Promise<PrinciplesMigrationResult> {
+  const plan = planOperatingPrinciplesMigration(notes);
+  if (plan.length === 0) {
+    return { migratedCount: 0, deletedCount: 0, refiledCount: 0 };
+  }
+
+  type BatchOp =
+    | {
+        kind: 'createLesson';
+        lessonId: string;
+        data: Record<string, unknown>;
+      }
+    | { kind: 'deleteNote'; noteId: string }
+    | { kind: 'refileNote'; noteId: string; lessonId: string };
+
+  const ops: BatchOp[] = [];
+  let deletedCount = 0;
+  let refiledCount = 0;
+
+  for (const item of plan) {
+    const lessonId = makeSafeId('lesson');
+    ops.push({
+      kind: 'createLesson',
+      lessonId,
+      data: stripUndefined({
+        ownerId: uid,
+        title: item.lessonInput.title.slice(0, LIMITS.LESSON_TITLE_MAX),
+        insight: item.lessonInput.insight.slice(0, LIMITS.LESSON_INSIGHT_MAX),
+        context: item.lessonInput.context.slice(0, LIMITS.LESSON_CONTEXT_MAX),
+        pillar: item.lessonInput.pillar,
+        sourceKind: item.lessonInput.sourceKind,
+        pinned: false,
+        revisitIntervalDays: item.lessonInput.revisitIntervalDays,
+        nextRevisitAt: addDaysDateKey(item.lessonInput.revisitIntervalDays),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    });
+
+    if (item.action === 'delete-after-lesson') {
+      deletedCount++;
+      ops.push({ kind: 'deleteNote', noteId: item.note.id });
+    } else {
+      refiledCount++;
+      ops.push({ kind: 'refileNote', noteId: item.note.id, lessonId });
+    }
+  }
+
+  const MAX_OPS_PER_BATCH = 200;
+  try {
+    for (let i = 0; i < ops.length; i += MAX_OPS_PER_BATCH) {
+      const chunk = ops.slice(i, i + MAX_OPS_PER_BATCH);
+      const batch = writeBatch(db);
+      for (const op of chunk) {
+        if (op.kind === 'createLesson') {
+          batch.set(doc(db, 'users', uid, 'lifeLessons', op.lessonId), op.data);
+        } else if (op.kind === 'deleteNote') {
+          batch.delete(doc(db, 'users', uid, 'notes', op.noteId));
+        } else if (op.kind === 'refileNote') {
+          batch.update(doc(db, 'users', uid, 'notes', op.noteId), {
+            collection: 'Essays & Drafts',
+            linkedLessonId: op.lessonId,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    }
+
+    return {
+      migratedCount: plan.length,
+      deletedCount,
+      refiledCount,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/lifeLessons`);
   }
 }

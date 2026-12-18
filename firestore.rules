@@ -60,7 +60,7 @@ service cloud.firestore {
 
     function isValidTask(data, userId) {
       return data.keys().hasAll(['ownerId', 'title', 'status', 'horizon', 'pillar', 'focusMinutesLogged', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'title', 'notes', 'status', 'horizon', 'pillar', 'dueDate', 'scheduledDay', 'goalId', 'courseId', 'focusMinutesLogged', 'externalRef', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'title', 'notes', 'status', 'horizon', 'pillar', 'dueDate', 'scheduledDay', 'goalId', 'courseId', 'projectId', 'focusMinutesLogged', 'externalRef', 'createdAt', 'updatedAt']) &&
         data.ownerId == userId &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
         isOptionalString(data, 'notes', 2000) &&
@@ -71,6 +71,7 @@ service cloud.firestore {
         isOptionalString(data, 'scheduledDay', 20) &&
         isOptionalId(data, 'goalId') &&
         isOptionalId(data, 'courseId') &&
+        isOptionalId(data, 'projectId') &&
         data.focusMinutesLogged is number && data.focusMinutesLogged >= 0 && data.focusMinutesLogged <= 100000 &&
         (!('externalRef' in data) || (data.externalRef is map && data.externalRef.keys().hasOnly(['source', 'externalId', 'url', 'courseLabel', 'listId']))) &&
         data.createdAt is timestamp &&
@@ -79,7 +80,7 @@ service cloud.firestore {
 
     function isValidFocusBlock(data, userId) {
       return data.keys().hasAll(['ownerId', 'title', 'dateKey', 'startTime', 'durationMins', 'status', 'resetBreakCompleted', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'title', 'dateKey', 'startTime', 'durationMins', 'status', 'linkedTaskId', 'linkedGoalId', 'linkedCourseId', 'resetBreakCompleted', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'title', 'dateKey', 'startTime', 'durationMins', 'status', 'linkedTaskId', 'linkedGoalId', 'linkedCourseId', 'linkedProjectId', 'resetBreakCompleted', 'createdAt', 'updatedAt']) &&
         data.ownerId == userId &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
         data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
@@ -89,6 +90,7 @@ service cloud.firestore {
         isOptionalId(data, 'linkedTaskId') &&
         isOptionalId(data, 'linkedGoalId') &&
         isOptionalId(data, 'linkedCourseId') &&
+        isOptionalId(data, 'linkedProjectId') &&
         data.resetBreakCompleted is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -131,11 +133,12 @@ service cloud.firestore {
 
     function isValidLifeLesson(data, userId) {
       return data.keys().hasAll(['ownerId', 'title', 'insight', 'pillar', 'pinned', 'revisitIntervalDays', 'nextRevisitAt', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'title', 'insight', 'context', 'pillar', 'pinned', 'revisitIntervalDays', 'nextRevisitAt', 'lastReviewedAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'title', 'insight', 'context', 'sourceKind', 'pillar', 'pinned', 'revisitIntervalDays', 'nextRevisitAt', 'lastReviewedAt', 'createdAt', 'updatedAt']) &&
         data.ownerId == userId &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
-        data.insight is string && data.insight.size() >= 1 && data.insight.size() <= 3000 &&
+        data.insight is string && data.insight.size() >= 1 && data.insight.size() <= 15000 &&
         isOptionalString(data, 'context', 3000) &&
+        (!('sourceKind' in data) || (data.sourceKind is string && data.sourceKind in ['reflection', 'book', 'note', 'experience'])) &&
         isValidPillar(data.pillar) &&
         data.pinned is bool &&
         data.revisitIntervalDays is number && data.revisitIntervalDays >= 1 && data.revisitIntervalDays <= 365 &&
@@ -147,7 +150,7 @@ service cloud.firestore {
 
     function isValidNote(data, userId) {
       return data.keys().hasAll(['ownerId', 'title', 'content', 'collection', 'driveAttachments', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'title', 'content', 'collection', 'linkedCourseId', 'linkedGoalId', 'linkedLessonId', 'driveAttachments', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'title', 'content', 'collection', 'linkedCourseId', 'linkedGoalId', 'linkedLessonId', 'linkedModuleId', 'linkedProjectId', 'driveAttachments', 'createdAt', 'updatedAt']) &&
         data.ownerId == userId &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
         data.content is string && data.content.size() <= 50000 &&
@@ -155,6 +158,8 @@ service cloud.firestore {
         isOptionalId(data, 'linkedCourseId') &&
         isOptionalId(data, 'linkedGoalId') &&
         isOptionalId(data, 'linkedLessonId') &&
+        isOptionalId(data, 'linkedModuleId') &&
+        isOptionalId(data, 'linkedProjectId') &&
         data.driveAttachments is list && data.driveAttachments.size() <= 15 &&
         (data.driveAttachments.size() == 0 || data.driveAttachments[0] is map) &&
         data.createdAt is timestamp &&
@@ -219,6 +224,53 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidStudyDeck(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'cards', 'recentAttempts', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'title', 'courseId', 'moduleId', 'primaryNoteId', 'cards', 'recentAttempts', 'createdAt', 'updatedAt']) &&
+        data.ownerId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        isOptionalId(data, 'courseId') &&
+        isOptionalId(data, 'moduleId') &&
+        isOptionalId(data, 'primaryNoteId') &&
+        data.cards is list && data.cards.size() <= 120 &&
+        (data.cards.size() == 0 || data.cards[0] is map) &&
+        data.recentAttempts is list && data.recentAttempts.size() <= 30 &&
+        (data.recentAttempts.size() == 0 || data.recentAttempts[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'status', 'pillar', 'focusMinutesLogged', 'deliverables', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'title', 'summary', 'status', 'pillar', 'linkedGoalId', 'targetDate', 'focusMinutesLogged', 'deliverables', 'createdAt', 'updatedAt']) &&
+        data.ownerId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        isOptionalString(data, 'summary', 2000) &&
+        data.status is string && data.status in ['active', 'paused', 'completed'] &&
+        isValidPillar(data.pillar) &&
+        isOptionalId(data, 'linkedGoalId') &&
+        isOptionalString(data, 'targetDate', 32) &&
+        data.focusMinutesLogged is number && data.focusMinutesLogged >= 0 && data.focusMinutesLogged <= 200000 &&
+        data.deliverables is list && data.deliverables.size() <= 30 &&
+        (data.deliverables.size() == 0 || data.deliverables[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWeeklyReview(data, userId) {
+      return data.keys().hasAll(['ownerId', 'weekStartKey', 'wins', 'frictions', 'nextPriorities', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'weekStartKey', 'wins', 'frictions', 'nextPriorities', 'aiSynthesis', 'createdAt', 'updatedAt']) &&
+        data.ownerId == userId &&
+        data.weekStartKey is string && data.weekStartKey.size() == 10 && data.weekStartKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.wins is string && data.wins.size() <= 4000 &&
+        data.frictions is string && data.frictions.size() <= 4000 &&
+        data.nextPriorities is list && data.nextPriorities.size() <= 5 &&
+        (data.nextPriorities.size() == 0 || (data.nextPriorities[0] is string && data.nextPriorities[0].size() <= 240)) &&
+        isOptionalString(data, 'aiSynthesis', 6000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // --- User Root Profile ---
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -259,7 +311,7 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['horizon', 'scheduledDay', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['focusMinutesLogged', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'notes', 'status', 'horizon', 'pillar', 'dueDate', 'scheduledDay', 'goalId', 'courseId', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'notes', 'status', 'horizon', 'pillar', 'dueDate', 'scheduledDay', 'goalId', 'courseId', 'projectId', 'updatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(taskId) && existing().ownerId == userId;
       }
@@ -282,7 +334,7 @@ service cloud.firestore {
             // Terminal state lock: once completed, only resetBreakCompleted can be acknowledged
             (existing().status == 'completed' && incoming().status == 'completed' && incoming().diff(existing()).affectedKeys().hasOnly(['resetBreakCompleted', 'updatedAt'])) ||
             (existing().status != 'completed' && existing().status != 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resetBreakCompleted', 'updatedAt'])) ||
-            (existing().status != 'completed' && existing().status != 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'dateKey', 'startTime', 'durationMins', 'linkedTaskId', 'linkedGoalId', 'linkedCourseId', 'updatedAt']))
+            (existing().status != 'completed' && existing().status != 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'dateKey', 'startTime', 'durationMins', 'linkedTaskId', 'linkedGoalId', 'linkedCourseId', 'linkedProjectId', 'updatedAt']))
           );
         allow delete: if isOwner(userId) && isValidId(blockId) && existing().ownerId == userId;
       }
@@ -348,7 +400,7 @@ service cloud.firestore {
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['nextRevisitAt', 'lastReviewedAt', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'insight', 'context', 'pillar', 'pinned', 'revisitIntervalDays', 'nextRevisitAt', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'insight', 'context', 'sourceKind', 'pillar', 'pinned', 'revisitIntervalDays', 'nextRevisitAt', 'updatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(lessonId) && existing().ownerId == userId;
       }
@@ -370,7 +422,8 @@ service cloud.firestore {
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'title', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['driveAttachments', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'collection', 'linkedCourseId', 'linkedGoalId', 'linkedLessonId', 'driveAttachments', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['collection', 'linkedCourseId', 'linkedGoalId', 'linkedLessonId', 'linkedModuleId', 'linkedProjectId', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'collection', 'linkedCourseId', 'linkedGoalId', 'linkedLessonId', 'linkedModuleId', 'linkedProjectId', 'driveAttachments', 'updatedAt'])
           );
         allow delete: if isOwner(userId) && isValidId(noteId) && existing().ownerId == userId;
       }
@@ -390,6 +443,7 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['sources', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['messages', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['artifacts', 'updatedAt']) ||
@@ -413,6 +467,7 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['messages', 'title', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['includeWorkspaceContext', 'updatedAt'])
           );
@@ -452,6 +507,73 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/users/$(userId));
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(eventId) && existing().ownerId == userId;
+      }
+
+      // --- Study Decks Subcollection ---
+      match /studyDecks/{deckId} {
+        allow get: if isOwner(userId) && isValidId(deckId) && existing().ownerId == userId;
+        allow list: if isOwner(userId) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) && isValidId(deckId) &&
+          isValidStudyDeck(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(deckId) &&
+          isValidStudyDeck(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['cards', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['recentAttempts', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['cards', 'recentAttempts', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'courseId', 'moduleId', 'primaryNoteId', 'cards', 'recentAttempts', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(deckId) && existing().ownerId == userId;
+      }
+
+      // --- Projects Subcollection ---
+      match /projects/{projectId} {
+        allow get: if isOwner(userId) && isValidId(projectId) && existing().ownerId == userId;
+        allow list: if isOwner(userId) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) && isValidId(projectId) &&
+          isValidProject(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(projectId) &&
+          isValidProject(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['focusMinutesLogged', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['deliverables', 'status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'status', 'pillar', 'linkedGoalId', 'targetDate', 'deliverables', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(projectId) && existing().ownerId == userId;
+      }
+
+      // --- Weekly Reviews Subcollection ---
+      match /weeklyReviews/{reviewId} {
+        allow get: if isOwner(userId) && isValidId(reviewId) && existing().ownerId == userId;
+        allow list: if isOwner(userId) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) && isValidId(reviewId) &&
+          isValidWeeklyReview(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isOwner(userId) && isValidId(reviewId) &&
+          isValidWeeklyReview(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().weekStartKey == existing().weekStartKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['wins', 'frictions', 'nextPriorities', 'aiSynthesis', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['wins', 'frictions', 'nextPriorities', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(reviewId) && existing().ownerId == userId;
       }
     }
   }

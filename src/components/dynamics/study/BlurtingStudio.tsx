@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -19,15 +19,17 @@ import {
   type StudyNoteSource,
 } from '../../../lib/activeRecallEngine';
 import { evaluateStudyAttempt, type BlurtEvaluationDto } from '../../../lib/api';
+import type { StudyAttemptSummary } from '../../../types/aranya';
 import { TACTILE_TAP } from '../../MotionPrimitives';
 import { RichMarkdown } from '../../RichMarkdown';
 
 interface BlurtingStudioProps {
   sources: StudyNoteSource[];
   onSaveAsNote?: (title: string, content: string) => Promise<void>;
+  onRecordAttempt?: (attempt: Omit<StudyAttemptSummary, 'id' | 'completedAtIso'>) => Promise<void>;
 }
 
-export function BlurtingStudio({ sources, onSaveAsNote }: BlurtingStudioProps) {
+export function BlurtingStudio({ sources, onSaveAsNote, onRecordAttempt }: BlurtingStudioProps) {
   const sections = useMemo(() => splitNotesIntoStudySections(sources), [sources]);
   const [selectedSectionId, setSelectedSectionId] = useState<string>('ALL');
   const [phase, setPhase] = useState<'peek' | 'blurt' | 'audit'>('blurt');
@@ -37,6 +39,8 @@ export function BlurtingStudio({ sources, onSaveAsNote }: BlurtingStudioProps) {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [savingNote, setSavingNote] = useState(false);
+  const [localScoreLogged, setLocalScoreLogged] = useState(false);
+  const startedAtRef = useRef<number>(Date.now());
 
   const targetMaterial = useMemo(() => {
     if (selectedSectionId === 'ALL' || sections.length === 0) {
@@ -90,6 +94,12 @@ export function BlurtingStudio({ sources, onSaveAsNote }: BlurtingStudioProps) {
         },
       });
       setAiAudit(res);
+      const durationMins = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 60000));
+      void onRecordAttempt?.({
+        method: 'blurting',
+        scorePct: Math.max(0, Math.min(100, Math.round(res.scorePct))),
+        durationMins,
+      });
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'Could not run Gemini gap critique.');
     } finally {
@@ -325,10 +335,33 @@ export function BlurtingStudio({ sources, onSaveAsNote }: BlurtingStudioProps) {
                   </motion.button>
                 )}
 
+                {onRecordAttempt && !aiAudit && !localScoreLogged && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalScoreLogged(true);
+                      const durationMins = Math.max(
+                        1,
+                        Math.round((Date.now() - startedAtRef.current) / 60000)
+                      );
+                      void onRecordAttempt({
+                        method: 'blurting',
+                        scorePct: Math.max(0, Math.min(100, Math.round(localAudit.coveragePct))),
+                        durationMins,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#2D4A3E] bg-[#FFFDF9] border border-[#E2DBD0] hover:border-[#2D4A3E] rounded-xl"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Log {localAudit.coveragePct}%
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
                     setPhase('blurt');
+                    setLocalScoreLogged(false);
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1E221F] bg-[#EFEAE0] hover:bg-[#E2DBD0] rounded-xl"
                 >

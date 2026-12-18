@@ -16,6 +16,7 @@ import {
   type StudyNoteSource,
 } from '../../../lib/activeRecallEngine';
 import { evaluateStudyAttempt, type ConceptMapEvaluationDto } from '../../../lib/api';
+import type { StudyAttemptSummary } from '../../../types/aranya';
 import { TACTILE_TAP } from '../../MotionPrimitives';
 import { RichMarkdown } from '../../RichMarkdown';
 
@@ -37,12 +38,14 @@ interface MapEdge {
 
 interface ConceptMapStudioProps {
   sources: StudyNoteSource[];
+  onRecordAttempt?: (attempt: Omit<StudyAttemptSummary, 'id' | 'completedAtIso'>) => Promise<void>;
 }
 
-export function ConceptMapStudio({ sources }: ConceptMapStudioProps) {
+export function ConceptMapStudio({ sources, onRecordAttempt }: ConceptMapStudioProps) {
   const W = 920;
   const H = 480;
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const startedAtRef = useRef<number>(Date.now());
 
   const [nodes, setNodes] = useState<MapNode[]>(() => [
     {
@@ -119,6 +122,12 @@ export function ConceptMapStudio({ sources }: ConceptMapStudioProps) {
       });
       setAudit(res);
       setShowCompareSource(true);
+      const durationMins = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 60000));
+      void onRecordAttempt?.({
+        method: 'concept-map',
+        scorePct: Math.max(0, Math.min(100, Math.round(res.completenessPct))),
+        durationMins,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not audit concept map.');
     } finally {

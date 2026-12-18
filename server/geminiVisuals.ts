@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import type { GoogleGenAI } from '@google/genai';
+import type { GoogleGenAI, Interactions } from '@google/genai';
 
 export const GENERATED_IMAGES_DIR = path.resolve(process.cwd(), 'data', 'generated-images');
 const FALLBACK_IMAGES_DIR = path.resolve(os.tmpdir(), 'aranya-generated-images');
@@ -205,6 +205,20 @@ export const EQUATION_AND_VISUAL_GUIDELINES = `Formatting, Equations & Visuals:
 - Use GitHub-Flavored Markdown tables for structured comparisons and truth/data tables.
 - When the generate_image tool is available and the user asks to create/draw/visualize an image or diagram — or when a visual diagram significantly clarifies a complex system, geometry, cycle, or concept — invoke generate_image, then embed the returned markdown image (![caption](url)) directly in your Markdown response.`;
 
+export const MAX_TOOL_TURNS = 3;
+
+export interface ExtraToolDefinition {
+  type: 'function';
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export type ExtraToolExecutor = (
+  name: string,
+  args: Record<string, unknown>
+) => Promise<{ ok: boolean; result: unknown }>;
+
 export interface StreamVisualChatOptions {
   ai: GoogleGenAI;
   systemInstruction: string;
@@ -215,6 +229,8 @@ export interface StreamVisualChatOptions {
   onTextChunk: (text: string) => void;
   onStatus?: (status: string) => void;
   isAborted?: () => boolean;
+  extraTools?: ExtraToolDefinition[];
+  executeExtraTool?: ExtraToolExecutor;
 }
 
 interface PendingToolCall {
@@ -224,11 +240,187 @@ interface PendingToolCall {
   argsObj?: Record<string, unknown>;
 }
 
+interface FunctionResultPayload {
+  type: 'function_result';
+  name: string;
+  call_id: string;
+  is_error?: boolean;
+  result: { type: 'text'; text: string }[];
+}
+
+function parseToolCallArgs(call: PendingToolCall): Record<string, unknown> {
+  if (call.argsObj) {
+    return call.argsObj;
+  }
+  if (call.argsRaw.trim()) {
+    try {
+      const parsed = JSON.parse(call.argsRaw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function statusLabelForTool(name: string): string {
+  if (name === 'search_workspace_knowledge') {
+    return 'Searching workspace notes & projects...';
+  }
+  if (name === 'propose_workspace_actions') {
+    return 'Preparing workspace action cards...';
+  }
+  return `Running ${name}...`;
+}
+
+async function executeSingleToolCall(params: {
+  ai: GoogleGenAI;
+  call: PendingToolCall;
+  userMessage: string;
+  imageMode: ImageGenerationMode;
+  extraToolNames: Set<string>;
+  executeExtraTool?: ExtraToolExecutor;
+  onStatus?: (status: string) => void;
+  generatedMarkdownImages: string[];
+}): Promise<{ result: FunctionResultPayload; ranImageTool: boolean }> {
+  const {
+    ai,
+    call,
+    userMessage,
+    imageMode,
+    extraToolNames,
+    executeExtraTool,
+    onStatus,
+    generatedMarkdownImages,
+  } = params;
+
+  if (call.name === 'generate_image') {
+    if (imageMode === 'off') {
+      return {
+        ranImageTool: false,
+        result: {
+          type: 'function_result',
+          name: call.name,
+          call_id: call.id,
+          is_error: true,
+          result: [
+            {
+              type: 'text',
+              text: JSON.stringify({ error: 'Image generation is disabled for this turn.' }),
+            },
+          ],
+        },
+      };
+    }
+
+    const parsedArgs = parseToolCallArgs(call) as {
+      prompt?: string;
+      caption?: string;
+      aspectRatio?: string;
+    };
+    const promptText = (
+      typeof parsedArgs.prompt === 'string' && parsedArgs.prompt.trim()
+        ? parsedArgs.prompt
+        : userMessage
+    ).trim();
+    const captionText = (
+      typeof parsedArgs.caption === 'string' && parsedArgs.caption.trim()
+        ? parsedArgs.caption
+        : 'Generated visual'
+    ).trim();
+
+    onStatus?.(`Generating visual: ${captionText.slice(0, 60)}...`);
+
+    try {
+      const img = await generateGeminiImage(ai, {
+        prompt: promptText,
+        aspectRatio: typeof parsedArgs.aspectRatio === 'string' ? parsedArgs.aspectRatio : undefined,
+        caption: captionText,
+      });
+      const markdownTag = `![${img.caption}](${img.url})`;
+      generatedMarkdownImages.push(markdownTag);
+
+      return {
+        ranImageTool: true,
+        result: {
+          type: 'function_result',
+          name: call.name,
+          call_id: call.id,
+          result: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: true,
+                imageUrl: img.url,
+                caption: img.caption,
+                markdownToEmbed: markdownTag,
+              }),
+            },
+          ],
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Image generation failed';
+      return {
+        ranImageTool: true,
+        result: {
+          type: 'function_result',
+          name: call.name,
+          call_id: call.id,
+          is_error: true,
+          result: [{ type: 'text', text: JSON.stringify({ error: msg }) }],
+        },
+      };
+    }
+  }
+
+  if (executeExtraTool && extraToolNames.has(call.name)) {
+    const parsedArgs = parseToolCallArgs(call);
+    onStatus?.(statusLabelForTool(call.name));
+    try {
+      const outcome = await executeExtraTool(call.name, parsedArgs);
+      return {
+        ranImageTool: false,
+        result: {
+          type: 'function_result',
+          name: call.name,
+          call_id: call.id,
+          ...(outcome.ok ? {} : { is_error: true }),
+          result: [{ type: 'text', text: JSON.stringify(outcome.result) }],
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Tool ${call.name} failed`;
+      return {
+        ranImageTool: false,
+        result: {
+          type: 'function_result',
+          name: call.name,
+          call_id: call.id,
+          is_error: true,
+          result: [{ type: 'text', text: JSON.stringify({ error: msg }) }],
+        },
+      };
+    }
+  }
+
+  return {
+    ranImageTool: false,
+    result: {
+      type: 'function_result',
+      name: call.name,
+      call_id: call.id,
+      is_error: true,
+      result: [{ type: 'text', text: JSON.stringify({ error: `Unsupported tool: ${call.name}` }) }],
+    },
+  };
+}
+
 /**
- * Streams a multi-turn Gemini Interaction with automatic `generate_image` tool execution.
- * Turn 1 streams text and/or captures function_call steps; if `generate_image` is invoked,
- * it executes Gemini Nano Banana 2.1, emits status updates, and resumes via Turn 2 so the
- * generated Markdown image is seamlessly woven into the response.
+ * Streams a multi-turn Gemini Interaction with automatic `generate_image` and optional
+ * custom tool execution for up to `MAX_TOOL_TURNS` (3) tool-call rounds.
  */
 export async function streamInteractionWithVisuals({
   ai,
@@ -240,6 +432,8 @@ export async function streamInteractionWithVisuals({
   onTextChunk,
   onStatus,
   isAborted,
+  extraTools,
+  executeExtraTool,
 }: StreamVisualChatOptions): Promise<string> {
   const inputSteps = [
     ...history.map((m) => ({
@@ -254,12 +448,18 @@ export async function streamInteractionWithVisuals({
     },
   ];
 
-  const enableTools = imageMode !== 'off';
-  const generationConfig: Record<string, unknown> = {
+  const extraToolList = extraTools ?? [];
+  const extraToolNames = new Set(extraToolList.map((t) => t.name));
+  const allTools = [
+    ...(imageMode !== 'off' ? [GENERATE_IMAGE_FUNCTION_TOOL] : []),
+    ...extraToolList,
+  ];
+
+  const initialGenerationConfig: Record<string, unknown> = {
     thinking_level: thinkingLevel,
   };
-  if (enableTools && imageMode === 'always') {
-    generationConfig.tool_choice = {
+  if (imageMode === 'always') {
+    initialGenerationConfig.tool_choice = {
       allowed_tools: {
         mode: 'any',
         tools: ['generate_image'],
@@ -273,172 +473,119 @@ export async function streamInteractionWithVisuals({
       '\n\nThe user explicitly requested a visual/image for this prompt. You MUST invoke the `generate_image` tool with a detailed visual prompt before providing your final response, and embed the resulting Markdown image.';
   } else if (imageMode === 'off') {
     effectiveSystemInstruction +=
-      '\n\nImage generation is disabled for this turn; answer with formatted text, tables, and LaTeX equations only.';
+      extraToolList.length > 0
+        ? '\n\nImage generation is disabled for this turn; answer with formatted text, tables, and LaTeX equations instead of images.'
+        : '\n\nImage generation is disabled for this turn; answer with formatted text, tables, and LaTeX equations only.';
   }
 
-  const stream1 = await ai.interactions.create({
-    model: GEMINI_TEXT_MODEL,
-    system_instruction: effectiveSystemInstruction,
-    input: inputSteps,
-    ...(enableTools ? { tools: [GENERATE_IMAGE_FUNCTION_TOOL] } : {}),
-    generation_config: generationConfig,
-    stream: true,
-  });
-
-  let firstInteractionId: string | null = null;
-  const toolCallsByIndex = new Map<number, PendingToolCall>();
+  let previousInteractionId: string | null = null;
+  let nextInput: typeof inputSteps | FunctionResultPayload[] = inputSteps;
   let accumulatedText = '';
+  const generatedMarkdownImages: string[] = [];
 
-  for await (const event of stream1) {
+  for (let turn = 0; turn <= MAX_TOOL_TURNS; turn++) {
     if (isAborted?.()) break;
 
-    if (event.event_type === 'error') {
-      throw new Error(event.error?.message || 'Gemini interaction stream error');
-    } else if (event.event_type === 'interaction.created') {
-      firstInteractionId = event.interaction.id;
-    } else if (event.event_type === 'step.start') {
-      if (event.step.type === 'function_call') {
-        toolCallsByIndex.set(event.index, {
-          id: event.step.id,
-          name: event.step.name,
-          argsRaw: '',
-          argsObj:
-            event.step.arguments && Object.keys(event.step.arguments).length > 0
-              ? event.step.arguments
-              : undefined,
-        });
-      }
-    } else if (event.event_type === 'step.delta') {
-      if (event.delta.type === 'text' && event.delta.text) {
-        accumulatedText += event.delta.text;
-        onTextChunk(event.delta.text);
-      } else if (event.delta.type === 'arguments_delta' && event.delta.arguments) {
-        const pending = toolCallsByIndex.get(event.index);
-        if (pending) {
-          pending.argsRaw += event.delta.arguments;
+    const allowToolsThisTurn = allTools.length > 0 && turn < MAX_TOOL_TURNS;
+    const generationConfig: Record<string, unknown> =
+      turn === 0 ? initialGenerationConfig : { thinking_level: thinkingLevel };
+
+    const stream: AsyncIterable<Interactions.InteractionSSEEvent> = await ai.interactions.create({
+      model: GEMINI_TEXT_MODEL,
+      system_instruction: effectiveSystemInstruction,
+      ...(previousInteractionId ? { previous_interaction_id: previousInteractionId } : {}),
+      input: nextInput,
+      ...(allowToolsThisTurn ? { tools: allTools } : {}),
+      generation_config: generationConfig,
+      stream: true,
+    });
+
+    let turnInteractionId: string | null = null;
+    const toolCallsByIndex = new Map<number, PendingToolCall>();
+
+    for await (const event of stream) {
+      if (isAborted?.()) break;
+
+      if (event.event_type === 'error') {
+        const fallbackMsg =
+          turn === 0 ? 'Gemini interaction stream error' : 'Gemini tool follow-up failed';
+        throw new Error(event.error?.message || fallbackMsg);
+      } else if (event.event_type === 'interaction.created') {
+        turnInteractionId = event.interaction.id;
+      } else if (event.event_type === 'step.start') {
+        if (event.step.type === 'function_call') {
+          toolCallsByIndex.set(event.index, {
+            id: event.step.id,
+            name: event.step.name,
+            argsRaw: '',
+            argsObj:
+              event.step.arguments && Object.keys(event.step.arguments).length > 0
+                ? event.step.arguments
+                : undefined,
+          });
+        }
+      } else if (event.event_type === 'step.delta') {
+        if (event.delta.type === 'text' && event.delta.text) {
+          accumulatedText += event.delta.text;
+          onTextChunk(event.delta.text);
+        } else if (event.delta.type === 'arguments_delta' && event.delta.arguments) {
+          const pending = toolCallsByIndex.get(event.index);
+          if (pending) {
+            pending.argsRaw += event.delta.arguments;
+          }
         }
       }
     }
-  }
 
-  if (isAborted?.() || toolCallsByIndex.size === 0 || !firstInteractionId) {
-    return accumulatedText;
-  }
-
-  // Execute requested generate_image tool calls
-  const functionResults: {
-    type: 'function_result';
-    name: string;
-    call_id: string;
-    is_error?: boolean;
-    result: { type: 'text'; text: string }[];
-  }[] = [];
-  const generatedMarkdownImages: string[] = [];
-
-  for (const call of toolCallsByIndex.values()) {
-    if (call.name !== 'generate_image') {
-      functionResults.push({
-        type: 'function_result',
-        name: call.name,
-        call_id: call.id,
-        is_error: true,
-        result: [{ type: 'text', text: JSON.stringify({ error: `Unsupported tool: ${call.name}` }) }],
-      });
-      continue;
+    if (
+      isAborted?.() ||
+      toolCallsByIndex.size === 0 ||
+      !turnInteractionId ||
+      turn >= MAX_TOOL_TURNS
+    ) {
+      break;
     }
 
-    let parsedArgs: { prompt?: string; caption?: string; aspectRatio?: string } = {};
-    if (call.argsObj) {
-      parsedArgs = call.argsObj as typeof parsedArgs;
-    } else if (call.argsRaw.trim()) {
-      try {
-        parsedArgs = JSON.parse(call.argsRaw) as typeof parsedArgs;
-      } catch {
-        parsedArgs = { prompt: userMessage, caption: 'Generated visual' };
-      }
+    previousInteractionId = turnInteractionId;
+
+    const functionResults: FunctionResultPayload[] = [];
+    let ranImageTool = false;
+
+    for (const call of toolCallsByIndex.values()) {
+      if (isAborted?.()) break;
+      const executed = await executeSingleToolCall({
+        ai,
+        call,
+        userMessage,
+        imageMode,
+        extraToolNames,
+        executeExtraTool,
+        onStatus,
+        generatedMarkdownImages,
+      });
+      if (executed.ranImageTool) ranImageTool = true;
+      functionResults.push(executed.result);
     }
 
-    const promptText = (parsedArgs.prompt || userMessage).trim();
-    const captionText = (parsedArgs.caption || 'Generated visual').trim();
-
-    onStatus?.(`Generating visual: ${captionText.slice(0, 60)}...`);
-
-    try {
-      const img = await generateGeminiImage(ai, {
-        prompt: promptText,
-        aspectRatio: parsedArgs.aspectRatio,
-        caption: captionText,
-      });
-      const markdownTag = `![${img.caption}](${img.url})`;
-      generatedMarkdownImages.push(markdownTag);
-
-      functionResults.push({
-        type: 'function_result',
-        name: call.name,
-        call_id: call.id,
-        result: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              imageUrl: img.url,
-              caption: img.caption,
-              markdownToEmbed: markdownTag,
-            }),
-          },
-        ],
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Image generation failed';
-      functionResults.push({
-        type: 'function_result',
-        name: call.name,
-        call_id: call.id,
-        is_error: true,
-        result: [{ type: 'text', text: JSON.stringify({ error: msg }) }],
-      });
-    }
-  }
-
-  if (isAborted?.()) return accumulatedText;
-
-  onStatus?.('Integrating visual into response...');
-
-  // Turn 2: Resume interaction with tool results so Gemini embeds the image and completes prose/equations
-  const stream2 = await ai.interactions.create({
-    model: GEMINI_TEXT_MODEL,
-    system_instruction: effectiveSystemInstruction,
-    previous_interaction_id: firstInteractionId,
-    input: functionResults,
-    generation_config: {
-      thinking_level: thinkingLevel,
-    },
-    stream: true,
-  });
-
-  let turn2Text = '';
-  for await (const event of stream2) {
     if (isAborted?.()) break;
-    if (event.event_type === 'error') {
-      throw new Error(event.error?.message || 'Gemini visual follow-up failed');
-    } else if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-      turn2Text += event.delta.text;
-      onTextChunk(event.delta.text);
-    }
+
+    onStatus?.(
+      ranImageTool ? 'Integrating visual into response...' : 'Synthesizing response...'
+    );
+    nextInput = functionResults;
   }
 
-  // Safety net: if the model forgot to include the markdown image link in Turn 2, append it cleanly
-  const combined = accumulatedText + turn2Text;
+  // Safety net: if the model forgot to include any generated markdown image link, append it cleanly
   const missingImages = generatedMarkdownImages.filter((md) => {
     const match = /\(([^)]+)\)/.exec(md);
-    return match ? !combined.includes(match[1]) : false;
+    return match ? !accumulatedText.includes(match[1]) : false;
   });
 
-  if (missingImages.length > 0) {
+  if (missingImages.length > 0 && !isAborted?.()) {
     const suffix = `\n\n${missingImages.join('\n\n')}`;
     onTextChunk(suffix);
-    return combined + suffix;
+    return accumulatedText + suffix;
   }
 
-  return combined;
+  return accumulatedText;
 }

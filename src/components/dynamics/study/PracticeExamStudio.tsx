@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Check,
@@ -22,14 +22,49 @@ import {
   generateStudySessionMaterial,
   type ExamShortAnswerGradeDto,
 } from '../../../lib/api';
+import type { StudyAttemptSummary } from '../../../types/aranya';
 import { TACTILE_TAP } from '../../MotionPrimitives';
 import { RichMarkdown } from '../../RichMarkdown';
 
-interface PracticeExamStudioProps {
-  sources: StudyNoteSource[];
+function computeExamScore(
+  questions: PracticeQuestionItem[],
+  mcqAnswers: Record<string, number>,
+  aiWrittenGrades: Record<string, ExamShortAnswerGradeDto>,
+  selfGrades: Record<string, 'missed' | 'partial' | 'solid'>,
+  writtenAnswers: Record<string, string>
+) {
+  if (questions.length === 0) return { pct: 0, earned: 0, total: 0 };
+  let totalPts = 0;
+  let earnedPts = 0;
+  for (const q of questions) {
+    totalPts += 100;
+    if (q.kind === 'mcq') {
+      if (mcqAnswers[q.id] !== undefined && mcqAnswers[q.id] === q.correctOptionIndex) {
+        earnedPts += 100;
+      }
+    } else if (aiWrittenGrades[q.id]) {
+      earnedPts += Math.max(0, Math.min(100, aiWrittenGrades[q.id].scorePct));
+    } else if (selfGrades[q.id] === 'solid') {
+      earnedPts += 100;
+    } else if (selfGrades[q.id] === 'partial') {
+      earnedPts += 55;
+    } else if ((writtenAnswers[q.id] || '').trim().length >= 25) {
+      earnedPts += 60;
+    }
+  }
+  return {
+    pct: Math.round(earnedPts / Math.max(1, totalPts / 100) / questions.length),
+    earned: Math.round(earnedPts / 100),
+    total: questions.length,
+  };
 }
 
-export function PracticeExamStudio({ sources }: PracticeExamStudioProps) {
+interface PracticeExamStudioProps {
+  sources: StudyNoteSource[];
+  onRecordAttempt?: (attempt: Omit<StudyAttemptSummary, 'id' | 'completedAtIso'>) => Promise<void>;
+}
+
+export function PracticeExamStudio({ sources, onRecordAttempt }: PracticeExamStudioProps) {
   const starterQuestions = useMemo(
     () => extractInstantSelfTestQuestions(sources),
     [sources]
@@ -52,6 +87,7 @@ export function PracticeExamStudio({ sources }: PracticeExamStudioProps) {
   const [secondsLeft, setSecondsLeft] = useState(12 * 60);
   const [gradingExam, setGradingExam] = useState(false);
   const [aiWrittenGrades, setAiWrittenGrades] = useState<Record<string, ExamShortAnswerGradeDto>>({});
+  const examStartRef = useRef<number>(Date.now());
 
   // Refresh local starter questions if sources change and no AI exam generated yet
   useEffect(() => {
@@ -109,6 +145,7 @@ export function PracticeExamStudio({ sources }: PracticeExamStudioProps) {
         setAiWrittenGrades({});
         if (autoStartTimed) {
           setSecondsLeft(durationMins * 60);
+          examStartRef.current = Date.now();
           setExamPhase('running');
         }
       }
@@ -132,54 +169,46 @@ export function PracticeExamStudio({ sources }: PracticeExamStudioProps) {
         userAnswer: writtenAnswers[q.id] || '',
       }));
 
-    if (shortAnswerItems.length === 0) return;
-
-    setGradingExam(true);
-    try {
-      const res = await evaluateStudyAttempt<{ grades?: ExamShortAnswerGradeDto[] }>({
-        mode: 'exam-grade',
-        sources: sources.map((s) => ({ title: s.title, content: s.content })),
-        payload: { submissions: shortAnswerItems },
-      });
-      const map: Record<string, ExamShortAnswerGradeDto> = {};
-      for (const g of res.grades || []) {
-        map[g.id] = g;
+    let resolvedGrades: Record<string, ExamShortAnswerGradeDto> = {};
+    if (shortAnswerItems.length > 0) {
+      setGradingExam(true);
+      try {
+        const res = await evaluateStudyAttempt<{ grades?: ExamShortAnswerGradeDto[] }>({
+          mode: 'exam-grade',
+          sources: sources.map((s) => ({ title: s.title, content: s.content })),
+          payload: { submissions: shortAnswerItems },
+        });
+        for (const g of res.grades || []) {
+          resolvedGrades[g.id] = g;
+        }
+        setAiWrittenGrades(resolvedGrades);
+      } catch {
+        // Fallback: user can still self-compare against modelAnswer
+      } finally {
+        setGradingExam(false);
       }
-      setAiWrittenGrades(map);
-    } catch {
-      // Fallback: user can still self-compare against modelAnswer
-    } finally {
-      setGradingExam(false);
     }
+
+    const summary = computeExamScore(
+      questions,
+      mcqAnswers,
+      resolvedGrades,
+      selfGrades,
+      writtenAnswers
+    );
+    const elapsedMins = Math.max(1, Math.round((Date.now() - examStartRef.current) / 60000));
+    void onRecordAttempt?.({
+      method: 'practice-exam',
+      scorePct: Math.max(0, Math.min(100, summary.pct)),
+      durationMins: elapsedMins,
+    });
   };
 
   // Compute overall Timed Exam score
-  const examScoreSummary = useMemo(() => {
-    if (questions.length === 0) return { pct: 0, earned: 0, total: 0 };
-    let totalPts = 0;
-    let earnedPts = 0;
-    for (const q of questions) {
-      totalPts += 100;
-      if (q.kind === 'mcq') {
-        if (mcqAnswers[q.id] !== undefined && mcqAnswers[q.id] === q.correctOptionIndex) {
-          earnedPts += 100;
-        }
-      } else if (aiWrittenGrades[q.id]) {
-        earnedPts += Math.max(0, Math.min(100, aiWrittenGrades[q.id].scorePct));
-      } else if (selfGrades[q.id] === 'solid') {
-        earnedPts += 100;
-      } else if (selfGrades[q.id] === 'partial') {
-        earnedPts += 55;
-      } else if ((writtenAnswers[q.id] || '').trim().length >= 25) {
-        earnedPts += 60;
-      }
-    }
-    return {
-      pct: Math.round(earnedPts / Math.max(1, totalPts / 100) / questions.length),
-      earned: Math.round(earnedPts / 100),
-      total: questions.length,
-    };
-  }, [questions, mcqAnswers, aiWrittenGrades, selfGrades, writtenAnswers]);
+  const examScoreSummary = useMemo(
+    () => computeExamScore(questions, mcqAnswers, aiWrittenGrades, selfGrades, writtenAnswers),
+    [questions, mcqAnswers, aiWrittenGrades, selfGrades, writtenAnswers]
+  );
 
   return (
     <div className="space-y-6">
@@ -248,6 +277,7 @@ export function PracticeExamStudio({ sources }: PracticeExamStudioProps) {
                 whileTap={TACTILE_TAP}
                 onClick={() => {
                   setSecondsLeft(durationMins * 60);
+                  examStartRef.current = Date.now();
                   setExamPhase('running');
                 }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-[#FFFDF9] bg-[#A84B2F] hover:bg-[#8E3E26] rounded-xl"
@@ -351,6 +381,7 @@ export function PracticeExamStudio({ sources }: PracticeExamStudioProps) {
               whileTap={TACTILE_TAP}
               onClick={() => {
                 setSecondsLeft(durationMins * 60);
+                examStartRef.current = Date.now();
                 setExamPhase('running');
               }}
               className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-[#FFFDF9] bg-[#2D4A3E] hover:bg-[#223A30] rounded-xl"

@@ -7,6 +7,7 @@ import {
   type CourseItem,
   type GoalItem,
   type LifePillar,
+  type ProjectItem,
   type TaskItem,
 } from '../types/aranya';
 import { AnimatedModal } from './MotionPrimitives';
@@ -15,6 +16,7 @@ interface TaskEditModalProps {
   task: TaskItem;
   goals: GoalItem[];
   courses: CourseItem[];
+  projects?: ProjectItem[];
   onSave: (
     taskId: string,
     patch: Partial<
@@ -29,6 +31,7 @@ interface TaskEditModalProps {
         | 'scheduledDay'
         | 'goalId'
         | 'courseId'
+        | 'projectId'
       >
     >
   ) => Promise<void>;
@@ -40,6 +43,7 @@ export function TaskEditModal({
   task,
   goals,
   courses,
+  projects,
   onSave,
   onDelete,
   onClose,
@@ -53,6 +57,7 @@ export function TaskEditModal({
   const [scheduledDay, setScheduledDay] = useState(task.scheduledDay || '');
   const [linkedGoalId, setLinkedGoalId] = useState(task.goalId || '');
   const [linkedCourseId, setLinkedCourseId] = useState(task.courseId || '');
+  const [linkedProjectId, setLinkedProjectId] = useState(task.projectId || '');
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -61,7 +66,21 @@ export function TaskEditModal({
     if (!title.trim()) return;
     setSaving(true);
     try {
-      await onSave(task.id, {
+      const patch: Partial<
+        Pick<
+          TaskItem,
+          | 'title'
+          | 'notes'
+          | 'status'
+          | 'horizon'
+          | 'pillar'
+          | 'dueDate'
+          | 'scheduledDay'
+          | 'goalId'
+          | 'courseId'
+          | 'projectId'
+        >
+      > = {
         title: title.trim(),
         notes: notes.trim(),
         status,
@@ -71,7 +90,11 @@ export function TaskEditModal({
         scheduledDay: scheduledDay || dueDate,
         goalId: linkedGoalId,
         courseId: linkedCourseId,
-      });
+      };
+      if (linkedProjectId !== (task.projectId || '')) {
+        patch.projectId = linkedProjectId;
+      }
+      await onSave(task.id, patch);
       onClose();
     } finally {
       setSaving(false);
@@ -233,6 +256,30 @@ export function TaskEditModal({
               ))}
             </select>
           </div>
+
+          {projects && projects.length > 0 && (
+            <div>
+              <label className="block text-xs font-medium text-[#5E635C] mb-1.5">
+                Link Project / Venture (optional)
+              </label>
+              <select
+                value={linkedProjectId}
+                onChange={(e) => setLinkedProjectId(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-[#F7F4EC] border border-[#E2DBD0] rounded-lg focus:outline-none focus:border-[#2D4A3E]"
+              >
+                <option value="">None</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title}
+                    {p.status !== 'active' ? ` (${p.status})` : ''}
+                  </option>
+                ))}
+                {linkedProjectId && !projects.some((p) => p.id === linkedProjectId) && (
+                  <option value={linkedProjectId}>Linked Project</option>
+                )}
+              </select>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-medium text-[#5E635C] mb-1.5">

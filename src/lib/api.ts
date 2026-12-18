@@ -6,6 +6,8 @@ import type {
   FlashcardItem,
   ImageGenerationMode,
   IntegrationsFeedResponse,
+  ProposedWorkspaceAction,
+  WorkspaceKnowledgeDigest,
 } from '../types/aranya';
 
 async function buildAuthHeaders(): Promise<Record<string, string>> {
@@ -255,7 +257,8 @@ async function consumeSseStream(
   body: Record<string, unknown>,
   onChunk: (text: string) => void,
   signal?: AbortSignal,
-  onStatus?: (status: string) => void
+  onStatus?: (status: string) => void,
+  onProposedActions?: (actions: ProposedWorkspaceAction[]) => void
 ): Promise<string> {
   const headers = await buildAuthHeaders();
   const res = await fetch(url, {
@@ -293,12 +296,16 @@ async function consumeSseStream(
       const parsed = JSON.parse(payloadStr) as {
         chunk?: string;
         status?: string;
+        proposedActions?: ProposedWorkspaceAction[];
         done?: boolean;
         error?: string;
       };
       if (parsed.error) throw new Error(parsed.error);
       if (parsed.status) {
         onStatus?.(parsed.status);
+      }
+      if (Array.isArray(parsed.proposedActions) && parsed.proposedActions.length > 0) {
+        onProposedActions?.(parsed.proposedActions);
       }
       if (parsed.chunk) {
         fullText += parsed.chunk;
@@ -315,13 +322,15 @@ export function streamGeminiChat(
     history: { role: 'user' | 'assistant'; content: string }[];
     message: string;
     workspaceContext?: string;
+    workspaceDigest?: WorkspaceKnowledgeDigest;
     imageMode?: ImageGenerationMode;
   },
   onChunk: (accumulatedText: string) => void,
   signal?: AbortSignal,
-  onStatus?: (status: string) => void
+  onStatus?: (status: string) => void,
+  onProposedActions?: (actions: ProposedWorkspaceAction[]) => void
 ): Promise<string> {
-  return consumeSseStream('/api/gemini/chat', params, onChunk, signal, onStatus);
+  return consumeSseStream('/api/gemini/chat', params, onChunk, signal, onStatus, onProposedActions);
 }
 
 export function streamNotebookQuery(
@@ -543,4 +552,24 @@ export async function evaluateStudyAttempt<T>(params: {
     credentials: 'include',
   });
   return parseJsonSafe<T>(res, 'Could not evaluate active recall attempt');
+}
+
+export async function generateWeeklyJournalSynthesis(payload: {
+  weekStartKey: string;
+  reflections: Array<{ dateKey: string; eveningReflection?: string; gratitude?: string }>;
+  completedTasks: string[];
+  focusMinutes: number;
+  pillarBreakdown?: Record<string, number>;
+}): Promise<{ synthesis: string }> {
+  const headers = await buildAuthHeaders();
+  const res = await fetch('/api/gemini/journal/weekly-synthesis', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    credentials: 'include',
+  });
+  return parseJsonSafe<{ synthesis: string }>(
+    res,
+    'Could not generate weekly journal synthesis'
+  );
 }
